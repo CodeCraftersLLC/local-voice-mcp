@@ -705,14 +705,29 @@ def write_ready_marker(ready_file: str | None, payload: str | None = None) -> No
         pass
 
 
+def run_on_main_thread(fn) -> None:
+    """
+    On macOS (AppKit / macOS 26+), NSStatusItem UI mutations such as setMenu:,
+    setHidden:, and setToolTip: must run on the main thread or BoardServices
+    raises SIGTRAP. Dispatch onto the AppKit main queue when called from a worker thread.
+    """
+    if sys.platform == "darwin" and threading.current_thread() is not threading.main_thread():
+        try:
+            from PyObjCTools import AppHelper
+
+            AppHelper.callAfter(fn)
+            return
+        except Exception:
+            pass
+    fn()
+
+
 def build_tray_app(ready_file: str | None = None):
     stop_event = threading.Event()
     initial_quiet = is_quiet_active()
     displayed_state = {"quiet": initial_quiet}
 
-    def refresh_icon(icon_obj, cfg: dict | None = None):
-        current_cfg = cfg if cfg is not None else load_config()
-        muted = is_quiet_active(current_cfg)
+    def _apply_refresh(icon_obj, muted: bool):
         displayed_state["quiet"] = muted
         icon_obj.icon = create_speaker_icon(muted)
         icon_obj.title = (
@@ -721,6 +736,11 @@ def build_tray_app(ready_file: str | None = None):
             else "Local Voice MCP — Active"
         )
         icon_obj.update_menu()
+
+    def refresh_icon(icon_obj, cfg: dict | None = None):
+        current_cfg = cfg if cfg is not None else load_config()
+        muted = is_quiet_active(current_cfg)
+        run_on_main_thread(lambda: _apply_refresh(icon_obj, muted))
 
     def update_config(icon_obj, mutator):
         lock_info = None
@@ -914,25 +934,27 @@ def build_tray_app(ready_file: str | None = None):
     )
 
     def setup(icon_obj):
-        # Honor SIGTERM received before pystray finished initializing
-        if stop_event.is_set():
-            icon_obj.stop()
-            return
+        def _finish_startup_on_main():
+            if stop_event.is_set():
+                icon_obj.stop()
+                return
 
-        if sys.platform == "darwin":
-            try:
-                import AppKit
+            if sys.platform == "darwin":
+                try:
+                    import AppKit
 
-                AppKit.NSApplication.sharedApplication().setActivationPolicy_(
-                    AppKit.NSApplicationActivationPolicyAccessory
-                )
-            except Exception:
-                pass
+                    AppKit.NSApplication.sharedApplication().setActivationPolicy_(
+                        AppKit.NSApplicationActivationPolicyAccessory
+                    )
+                except Exception:
+                    pass
 
-        icon_obj.visible = True
-        # Sync displayed icon and cached state to the same fresh config snapshot
-        refresh_icon(icon_obj)
-        write_ready_marker(ready_file, f"ready:{os.getpid()}\n")
+            icon_obj.visible = True
+            # Sync displayed icon and cached state to the same fresh config snapshot
+            _apply_refresh(icon_obj, is_quiet_active())
+            write_ready_marker(ready_file, f"ready:{os.getpid()}\n")
+
+        run_on_main_thread(_finish_startup_on_main)
 
         def watch_loop():
             while not stop_event.wait(2.0):
