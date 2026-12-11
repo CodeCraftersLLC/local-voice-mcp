@@ -1,9 +1,11 @@
-"""Unit tests for scripts/tray_app.py locking and error-handling behavior."""
+"""Unit tests for scripts/tray_app.py locking, timestamp parity, identity, and error handling."""
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import errno
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -13,24 +15,70 @@ from unittest import mock
 
 
 def _load_tray_module():
-    """Load scripts/tray_app.py with lightweight stubs if pystray/PIL are unavailable."""
+    """Load scripts/tray_app.py with GUI modules unconditionally stubbed so headless hosts never fail."""
     script_path = os.path.abspath(
         os.path.join(os.path.dirname(__file__), "../../scripts/tray_app.py")
     )
-    with mock.patch.dict(sys.modules):
-        for mod_name in ("pystray", "PIL", "PIL.Image", "PIL.ImageDraw"):
-            if mod_name not in sys.modules:
-                try:
-                    __import__(mod_name)
-                except ImportError:
-                    stub = types.ModuleType(mod_name)
-                    if mod_name == "PIL":
-                        stub.Image = types.ModuleType("PIL.Image")  # type: ignore[attr-defined]
-                        stub.ImageDraw = types.ModuleType("PIL.ImageDraw")  # type: ignore[attr-defined]
-                    elif mod_name == "PIL.Image":
-                        stub.Image = object  # type: ignore[attr-defined]
-                    sys.modules[mod_name] = stub
 
+    pystray_stub = types.ModuleType("pystray")
+
+    class _FakeIcon:
+        HAS_MENU = True
+
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.kwargs = kwargs
+            self.visible = False
+            self.icon = None
+            self.title = ""
+
+        def update_menu(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def run(self, setup=None):
+            if setup:
+                setup(self)
+
+    class _FakeMenu:
+        SEPARATOR = object()
+
+        def __init__(self, *items):
+            self.items = items
+
+    class _FakeMenuItem:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.kwargs = kwargs
+
+    pystray_stub.Icon = _FakeIcon  # type: ignore[attr-defined]
+    pystray_stub.Menu = _FakeMenu  # type: ignore[attr-defined]
+    pystray_stub.MenuItem = _FakeMenuItem  # type: ignore[attr-defined]
+
+    pil_stub = types.ModuleType("PIL")
+    pil_image_stub = types.ModuleType("PIL.Image")
+    pil_image_stub.Image = object  # type: ignore[attr-defined]
+    pil_image_stub.new = lambda *a, **kw: object()  # type: ignore[attr-defined]
+    pil_draw_stub = types.ModuleType("PIL.ImageDraw")
+    pil_draw_stub.Draw = lambda _img: types.SimpleNamespace(  # type: ignore[attr-defined]
+        rounded_rectangle=lambda *a, **kw: None,
+        polygon=lambda *a, **kw: None,
+        arc=lambda *a, **kw: None,
+        line=lambda *a, **kw: None,
+    )
+    pil_stub.Image = pil_image_stub  # type: ignore[attr-defined]
+    pil_stub.ImageDraw = pil_draw_stub  # type: ignore[attr-defined]
+
+    stubbed_modules = {
+        "pystray": pystray_stub,
+        "PIL": pil_stub,
+        "PIL.Image": pil_image_stub,
+        "PIL.ImageDraw": pil_draw_stub,
+    }
+
+    with mock.patch.dict(sys.modules, stubbed_modules):
         spec = importlib.util.spec_from_file_location("tray_app_under_test", script_path)
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
@@ -164,7 +212,7 @@ class TestTrayLocking(unittest.TestCase):
         with mock.patch.object(
             tray_app, "_try_acquire_os_lock", return_value=("locked", None)
         ), mock.patch.object(
-            tray_app, "read_recorded_pid_info", return_value=(None, None)
+            tray_app, "read_recorded_pid_info", return_value=(None, None, None)
         ), mock.patch.object(
             tray_app.time, "monotonic", side_effect=monotonic_values
         ):
@@ -181,7 +229,7 @@ class TestTrayLocking(unittest.TestCase):
         ), mock.patch.object(
             tray_app,
             "read_recorded_pid_info",
-            return_value=(42424, "/tmp/tray_app.py"),
+            return_value=(42424, "/tmp/tray_app.py", "posix:Mon Jan 1 00:00:00 2026"),
         ), mock.patch.object(
             tray_app, "terminate_process", return_value=True
         ) as mock_terminate, mock.patch.object(
@@ -191,7 +239,9 @@ class TestTrayLocking(unittest.TestCase):
         ):
             result = tray_app.acquire_single_instance_lock(force=True)
             self.assertEqual(result, "acquired")
-            mock_terminate.assert_called_once_with(42424, "/tmp/tray_app.py")
+            mock_terminate.assert_called_once_with(
+                42424, "/tmp/tray_app.py", "posix:Mon Jan 1 00:00:00 2026"
+            )
             self.assertIs(tray_app._lock_file_handle, fake_handle)
             tray_app._lock_file_handle = None
 
@@ -203,7 +253,7 @@ class TestTrayLocking(unittest.TestCase):
         ), mock.patch.object(
             tray_app,
             "read_recorded_pid_info",
-            return_value=(42424, "/tmp/tray_app.py"),
+            return_value=(42424, "/tmp/tray_app.py", None),
         ), mock.patch.object(
             tray_app, "terminate_process", return_value=True
         ), mock.patch.object(
@@ -212,6 +262,133 @@ class TestTrayLocking(unittest.TestCase):
             result = tray_app.acquire_single_instance_lock(force=True)
             self.assertEqual(result, "error")
             self.assertIn("lock chmod", tray_app._last_lock_error or "")
+
+    def test_config_lock_reclaims_reused_pid_on_start_time_mismatch(self):
+        with open(tray_app.CONFIG_LOCK_FILE, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "pid": os.getpid(),
+                    "token": "dead-writer-token",
+                    "startTime": "posix:old-start-time",
+                },
+                f,
+            )
+
+        with mock.patch.object(tray_app, "is_pid_running", return_value=True), mock.patch.object(
+            tray_app, "get_process_start_time", return_value="posix:new-reused-start-time"
+        ):
+            reclaimable, pid, token = tray_app._is_config_lock_reclaimable(
+                tray_app.CONFIG_LOCK_FILE, 15.0
+            )
+            self.assertTrue(reclaimable)
+            self.assertEqual(pid, os.getpid())
+            self.assertEqual(token, "dead-writer-token")
+
+
+class TestTrayTimestampParity(unittest.TestCase):
+    """Exact same fixtures verified in tests/utils/user-config.test.ts."""
+
+    def test_accepts_valid_iso_timestamps(self):
+        accepted = [
+            ("2030-04-01T12:00:00Z", datetime(2030, 4, 1, 12, 0, 0, tzinfo=timezone.utc)),
+            (
+                "2030-04-01T12:30:45.125Z",
+                datetime(2030, 4, 1, 12, 30, 45, 125000, tzinfo=timezone.utc),
+            ),
+            ("2030-04-01 12:15", datetime(2030, 4, 1, 12, 15, 0, tzinfo=timezone.utc)),
+            ("2030-04-01T14:00:00+02:00", datetime(2030, 4, 1, 12, 0, 0, tzinfo=timezone.utc)),
+            ("2030-04-01T07:00:00-05:00", datetime(2030, 4, 1, 12, 0, 0, tzinfo=timezone.utc)),
+            ("2030-04-01t12:00:00z", datetime(2030, 4, 1, 12, 0, 0, tzinfo=timezone.utc)),
+        ]
+        for raw, expected in accepted:
+            self.assertEqual(tray_app.parse_iso_utc(raw), expected, msg=f"Failed for {raw}")
+
+    def test_rejects_ambiguous_or_invalid_timestamps(self):
+        rejected = [
+            "",
+            "   ",
+            "2030-04-01",
+            "2030-04-01T12",
+            "2030-04-01T24:00:00Z",
+            "2030-04-01T12:60:00Z",
+            "2030-04-01T12:00:60Z",
+            "2030-02-29T12:00:00Z",
+            "2030-04-01T12:00:00+25:00",
+            "2030-04-01T12:00:00+00:60",
+            "2030-W14-1",
+            "Apr 1 2030 12:00:00 GMT",
+        ]
+        for raw in rejected:
+            self.assertIsNone(tray_app.parse_iso_utc(raw), msg=f"Should reject {raw}")
+
+
+class TestTrayIdentityAndMenu(unittest.TestCase):
+    def test_argv_matches_only_at_script_position(self):
+        script = "/opt/local-voice/scripts/tray_app.py"
+        self.assertTrue(
+            tray_app._argv_matches_tray(["/usr/bin/python3", script, "--force"], script)
+        )
+        self.assertTrue(
+            tray_app._argv_matches_tray(
+                ["/usr/bin/python3", "-B", "-u", script, "--ready-file", "/tmp/r"], script
+            )
+        )
+        # Must NOT match when tray_app.py is passed as an argument to another script or module
+        self.assertFalse(
+            tray_app._argv_matches_tray(
+                ["/usr/bin/python3", "/usr/bin/black", script], script
+            )
+        )
+        self.assertFalse(
+            tray_app._argv_matches_tray(
+                ["/usr/bin/python3", "-m", "black", script], script
+            )
+        )
+        self.assertFalse(
+            tray_app._argv_matches_tray(
+                ["/usr/bin/python3", "-c", f"open('{script}')"], script
+            )
+        )
+
+    def test_posix_args_matches_only_at_script_position(self):
+        script = "/opt/my app/scripts/tray_app.py"
+        comm = "/usr/local/bin/python3"
+        self.assertTrue(
+            tray_app._posix_args_matches_tray_at_script_position(
+                f"{comm} {script} --ready-file /tmp/r", comm, script
+            )
+        )
+        self.assertFalse(
+            tray_app._posix_args_matches_tray_at_script_position(
+                f"{comm} /usr/bin/ruff format {script}", comm, script
+            )
+        )
+
+    def test_backend_supports_menu_checks_has_menu_flag(self):
+        with mock.patch.object(tray_app.pystray.Icon, "HAS_MENU", False, create=True):
+            self.assertFalse(tray_app.backend_supports_menu())
+        with mock.patch.object(tray_app.pystray.Icon, "HAS_MENU", True, create=True):
+            self.assertTrue(tray_app.backend_supports_menu())
+
+    def test_config_display_snapshot_detects_volume_voice_and_snooze_edits(self):
+        base = {"quietMode": False, "quietUntil": None, "volume": 50, "useMaleVoice": None}
+        vol_changed = {**base, "volume": 25}
+        voice_changed = {**base, "useMaleVoice": True}
+        snooze_a = {**base, "quietUntil": "2035-01-01T12:00:00Z"}
+        snooze_b = {**base, "quietUntil": "2035-01-01T13:00:00Z"}
+
+        self.assertNotEqual(
+            tray_app._config_display_snapshot(base),
+            tray_app._config_display_snapshot(vol_changed),
+        )
+        self.assertNotEqual(
+            tray_app._config_display_snapshot(base),
+            tray_app._config_display_snapshot(voice_changed),
+        )
+        self.assertNotEqual(
+            tray_app._config_display_snapshot(snooze_a),
+            tray_app._config_display_snapshot(snooze_b),
+        )
 
 
 if __name__ == "__main__":

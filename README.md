@@ -119,7 +119,7 @@ KOKORO_VOICE="am_adam,af_sarah"
 ## Features
 
 - **MCP Server Implementation**: Full Model Context Protocol server using `@modelcontextprotocol/sdk`
-- **HTTP API**: ElevenLabs-compatible REST API for direct integration
+- **HTTP API**: Authenticated local REST API (`POST /tts`) for direct integration
 - **Text-to-Speech Synthesis**: High-quality voice synthesis using Chatterbox Turbo TTS
 - **Voice Cloning**: Support for reference audio for voice cloning
 - **Paralinguistic Tags**: Add expressive elements like `[laugh]`, `[sigh]`, `[cough]` directly in text
@@ -134,7 +134,7 @@ KOKORO_VOICE="am_adam,af_sarah"
 ### From npm (Recommended)
 
 ```bash
-npm install -g local-voice-mcp
+npm install -g @codecraftersllc/local-voice-mcp
 ```
 
 ### From Source
@@ -159,21 +159,21 @@ local-voice-mcp-server
 Or using npx:
 
 ```bash
-npx local-voice-mcp-server
+npx -y @codecraftersllc/local-voice-mcp
 ```
 
 ### HTTP Server Mode
 
-Run as an HTTP server:
+Run as an HTTP server (requires `API_KEY` to be configured; binds to `127.0.0.1` by default):
 
 ```bash
-MCP_MODE=http local-voice-mcp-server
+API_KEY=your-secret-key MCP_MODE=http local-voice-mcp-server
 ```
 
-Or set the port:
+Or set the port (and optionally `HOST` if binding beyond loopback):
 
 ```bash
-PORT=3000 MCP_MODE=http local-voice-mcp-server
+API_KEY=your-secret-key PORT=3000 MCP_MODE=http local-voice-mcp-server
 ```
 
 ### System Tray / Menu Bar & Quiet Mode
@@ -343,26 +343,18 @@ Returns the current status of the TTS service.
 }
 ```
 
-## MCP Resources
-
-### `service-info`
-
-Provides information about the Local Voice MCP service.
-
-**URI:** `local-voice://service-info`
-
 ## HTTP API
 
-When running in HTTP mode, the server exposes:
+When running in HTTP mode (`MCP_MODE=http`), `API_KEY` is required at startup. The server binds to `127.0.0.1` by default (override with `HOST`) and exposes:
 
 ### `POST /tts`
 
-ElevenLabs-compatible text-to-speech endpoint.
+Synthesizes text to a WAV audio stream. Use `tts_status` in MCP mode to query engine readiness and playback state.
 
 **Headers:**
 
-- `X-API-Key`: API key (placeholder for authentication)
-- `Content-Type`: application/json
+- `x-api-key` (required): Must match the server's `API_KEY` environment variable
+- `Content-Type` (required): `application/json`
 
 **Request Body:**
 
@@ -375,10 +367,13 @@ ElevenLabs-compatible text-to-speech endpoint.
 }
 ```
 
-**Response:**
+**Responses:**
 
-- Content-Type: `audio/wav`
-- Binary audio data
+- `200 OK`: `Content-Type: audio/wav` binary audio stream
+- `400 Bad Request`: Invalid JSON payload, text, or engine options
+- `401 Unauthorized` / `403 Forbidden`: Missing or invalid `x-api-key`
+- `415 Unsupported Media Type`: Non-JSON `Content-Type`
+- `429 Too Many Requests`: Synthesis concurrency queue is full
 
 ## Configuration
 
@@ -386,12 +381,17 @@ ElevenLabs-compatible text-to-speech endpoint.
 
 #### Server Configuration
 
-- `PORT`: HTTP server port (default: 59125)
-- `MCP_MODE`: Operation mode - "mcp" or "http" (default: "mcp")
+- `API_KEY`: Required API key for authenticating `POST /tts` requests in HTTP mode
+- `HOST`: HTTP bind host (default: `127.0.0.1`)
+- `PORT`: HTTP server port (default: `59125` or next available port)
+- `MCP_MODE`: Operation mode - `"mcp"` or `"http"` (default: `"mcp"`)
+- `MAX_CONCURRENT_SYNTHESIS`: Maximum concurrent Python synthesis jobs (default: `2`)
+- `MAX_QUEUED_SYNTHESIS`: Maximum queued synthesis jobs before returning busy/429 (default: `8`)
+- `TTS_TIMEOUT_MS`: Maximum synthesis job duration in milliseconds (default: `120000`)
 
 #### TTS Engine Selection
 
-- `TTS_ENGINE`: TTS engine to use - "chatterbox", "kani-mlx", or "kokoro" (default: "chatterbox")
+- `TTS_ENGINE`: TTS engine to use - `"chatterbox"` or `"kokoro"` (default: `"chatterbox"`)
 
 #### Chatterbox Turbo TTS Configuration
 
@@ -482,7 +482,7 @@ Add to your MCP client configuration:
 {
   "local-voice-mcp": {
     "command": "npx",
-    "args": ["-y", "local-voice-mcp-server"],
+    "args": ["-y", "@codecraftersllc/local-voice-mcp"],
     "env": {}
   }
 }
@@ -497,9 +497,9 @@ Cursor is a popular AI-powered code editor that supports MCP. Here's how to test
 First, install the package globally or ensure it's available:
 
 ```bash
-npm install -g local-voice-mcp
+npm install -g @codecraftersllc/local-voice-mcp
 # or
-npm install local-voice-mcp
+npm install @codecraftersllc/local-voice-mcp
 ```
 
 ### 2. Configure Cursor
@@ -531,7 +531,7 @@ Or if using npx:
   "mcpServers": {
     "local-voice-mcp": {
       "command": "npx",
-      "args": ["-y", "local-voice-mcp-server"],
+      "args": ["-y", "@codecraftersllc/local-voice-mcp"],
       "env": {}
     }
   }
@@ -608,7 +608,7 @@ All responses are in structured JSON format with clear file paths, making it eas
 
 ## Requirements
 
-- Node.js 16+
+- Node.js 18+
 - Python 3.10-3.12 (Python 3.13+ not yet supported by mlx-audio dependencies)
 - PyTorch (for CUDA/CPU backends)
 - For Apple Silicon: `pip install mlx-audio`

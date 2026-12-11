@@ -3,9 +3,9 @@
 import { spawn } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
-import { createMCPServer } from "./mcp/mcp-server";
-import { startApp } from "./server";
-import getPort from "get-port";
+import { createMCPServer, shutdownMCPServer } from "./mcp/mcp-server";
+import { shutdownHttpServer, startApp } from "./server";
+import { findAvailablePort } from "./utils/port-finder";
 import { logger } from "./utils/logger";
 
 const MODE = (() => {
@@ -19,7 +19,7 @@ const MODE = (() => {
 /**
  * Get a port number, either from environment variable or find an available one
  */
-async function getPortNumber(): Promise<number> {
+async function getPortNumber(host: string): Promise<number> {
   const envPort = process.env.PORT;
 
   if (envPort) {
@@ -30,8 +30,7 @@ async function getPortNumber(): Promise<number> {
     return port;
   }
 
-  // No environment variable set, find an available port starting from 59125
-  return await getPort({ port: 59125 });
+  return await findAvailablePort(59125, host);
 }
 
 export function maybeStartTrayHelper(): void {
@@ -105,12 +104,11 @@ async function main() {
 
   try {
     if (MODE === "http") {
-      // Get an available port (from env var or find one automatically)
-      const port = await getPortNumber();
-      logger.info(`Starting HTTP server on port ${port}...`);
-      await startApp(port);
+      const host = process.env.HOST?.trim() || "127.0.0.1";
+      const port = await getPortNumber(host);
+      logger.info(`Starting HTTP server on ${host}:${port}...`);
+      await startApp(port, host);
     } else {
-      // Start MCP server mode (default)
       logger.info("Starting MCP server with stdio transport...");
       await createMCPServer();
     }
@@ -120,20 +118,43 @@ async function main() {
   }
 }
 
-// Graceful shutdown
+// Graceful shutdown that terminates active synthesis workers before exiting
 if (require.main === module) {
+  let shuttingDown = false;
   const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM"];
   signals.forEach((signal) => {
-    process.on(signal, () => {
+    process.on(signal, async () => {
+      if (shuttingDown) {
+        return;
+      }
+      shuttingDown = true;
       logger.info(
-        `\nReceived ${signal}. Shutting down Local Voice MCP server...`
+        `Received ${signal}. Shutting down Local Voice MCP server...`
       );
-      // Perform any cleanup here if necessary (e.g., server.close())
-      // For Express, active connections might keep it alive briefly.
-      // process.exit() will eventually terminate.
-      // If chatterbox service or python script need explicit shutdown, add here.
-      logger.info("Server shut down.");
-      process.exit(0);
+      const forceTimer = setTimeout(() => {
+        logger.error("Forced shutdown after 10 seconds");
+        process.exit(1);
+      }, 10_000);
+      if (typeof forceTimer.unref === "function") {
+        forceTimer.unref();
+      }
+
+      try {
+        if (MODE === "http") {
+          await shutdownHttpServer();
+        } else {
+          await shutdownMCPServer();
+        }
+        clearTimeout(forceTimer);
+        logger.info("Server shut down cleanly.");
+        process.exit(0);
+      } catch (err) {
+        logger.error(
+          "Error during shutdown:",
+          err instanceof Error ? err.message : String(err)
+        );
+        process.exit(1);
+      }
     });
   });
 

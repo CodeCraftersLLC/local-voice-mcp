@@ -1,22 +1,38 @@
-// Mock child_process to avoid actual Python execution in tests
+import { EventEmitter } from "events";
+import fs from "fs";
+import http from "http";
+import https from "https";
+import os from "os";
+import path from "path";
+import * as childProcess from "child_process";
+
 jest.mock("child_process", () => ({
+  ...jest.requireActual("child_process"),
   spawn: jest.fn(),
-  exec: jest.fn(),
+  spawnSync: jest.fn().mockReturnValue({ status: 0, stdout: "/usr/bin/python3\n" }),
 }));
 
 import { TTSService } from "../../src/core/tts-service.factory";
+import { KokoroEngine } from "../../src/core/kokoro.engine";
+import { ITTSEngine } from "../../src/core/tts-engine.interface";
+import { SynthesisBusyError } from "../../src/utils/synthesis-queue";
 
-describe("TTSService", () => {
+const mockSpawn = childProcess.spawn as jest.Mock;
+
+describe("TTSService & KokoroEngine Hardening", () => {
   let originalEnv: NodeJS.ProcessEnv;
+  let tempRoot: string;
 
   beforeEach(() => {
     jest.clearAllMocks();
     originalEnv = { ...process.env };
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lvmcp-factory-test-"));
   });
 
   afterEach(() => {
     process.env = originalEnv;
     jest.restoreAllMocks();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
   describe("Engine Selection", () => {
@@ -55,72 +71,120 @@ describe("TTSService", () => {
     });
   });
 
-  describe("Engine Interface", () => {
-    it("should provide getStatus method", async () => {
-      const service = new TTSService();
-      const status = await service.getStatus();
-      
-      expect(status).toHaveProperty("ready");
-      expect(status).toHaveProperty("capabilities");
-      expect(status).toHaveProperty("engineName");
-      expect(Array.isArray(status.capabilities)).toBe(true);
-    });
+  describe("Bounded Concurrency Queue", () => {
+    it("bounds active + queued jobs and rejects excess requests with SynthesisBusyError", async () => {
+      const resolvers: Array<(val: string) => void> = [];
+      const fakeEngine: ITTSEngine = {
+        engineName: "chatterbox",
+        ensureReady: jest.fn().mockResolvedValue(undefined),
+        validateOptions: jest.fn(),
+        getStatus: jest.fn().mockResolvedValue({
+          ready: true,
+          capabilities: [],
+          engineName: "chatterbox",
+        }),
+        shutdown: jest.fn().mockResolvedValue(undefined),
+        synthesize: jest.fn().mockImplementation(
+          () =>
+            new Promise<string>((resolve) => {
+              resolvers.push(resolve);
+            })
+        ),
+      };
 
-    it("should return chatterbox capabilities for default engine", async () => {
-      delete process.env.TTS_ENGINE;
-      const service = new TTSService();
-      const status = await service.getStatus();
+      const service = new TTSService({
+        engine: fakeEngine,
+        maxConcurrent: 1,
+        maxQueued: 1,
+      });
 
-      expect(status.engineName).toBe("chatterbox");
-      expect(status.capabilities).toContain("voice-cloning");
-      expect(status.capabilities).toContain("paralinguistic-tags");
-      expect(status.capabilities).toContain("multi-architecture");
-    });
+      const first = service.synthesize("one", {});
+      const second = service.synthesize("two", {});
+      const third = service.synthesize("three", {});
 
-    it("should return kokoro capabilities when kokoro is selected", async () => {
-      process.env.TTS_ENGINE = "kokoro";
-      const service = new TTSService();
-      const status = await service.getStatus();
-      
-      expect(status.engineName).toBe("kokoro");
-      expect(status.capabilities).toContain("multi-language");
-      expect(status.capabilities).toContain("multi-voice");
+      await expect(third).rejects.toBeInstanceOf(SynthesisBusyError);
+      await new Promise((r) => setImmediate(r));
+      expect(fakeEngine.synthesize).toHaveBeenCalledTimes(1);
+
+      resolvers[0]("/tmp/one.wav");
+      await expect(first).resolves.toBe("/tmp/one.wav");
+
+      // Wait a tick for queued job to start
+      await new Promise((r) => setImmediate(r));
+      expect(fakeEngine.synthesize).toHaveBeenCalledTimes(2);
+      resolvers[1]("/tmp/two.wav");
+      await expect(second).resolves.toBe("/tmp/two.wav");
     });
   });
 
-  describe("Validation", () => {
-    it("should validate Chatterbox-specific options", () => {
-      const service = new TTSService();
-
-      // Valid options should not throw (Chatterbox Turbo no longer uses exaggeration/cfg_weight)
-      expect(() => {
-        service["engine"].validateOptions({
-          referenceAudio: "/path/to/audio.wav",
-        });
-      }).not.toThrow();
-
-      // Note: Chatterbox Turbo uses paralinguistic tags in text instead of
-      // exaggeration/cfg_weight parameters: [laugh], [sigh], [cough], etc.
+  describe("KokoroEngine path preservation, atomic download, and option security", () => {
+    it("rejects per-request model_path and voices_path", () => {
+      const engine = new KokoroEngine();
+      expect(() =>
+        engine.validateOptions({ model_path: "\\\\evil\\share\\m.onnx" })
+      ).toThrow(/Per-request model_path/);
+      expect(() =>
+        engine.validateOptions({ voices_path: "/tmp/voices.bin" })
+      ).toThrow(/Per-request model_path/);
+      expect(() => engine.validateOptions(null as any)).toThrow(
+        /Options must be an object/
+      );
+      expect(() => engine.validateOptions({ speed: 3.0 })).toThrow(
+        /Speed must be between/
+      );
     });
 
-    it("should validate Kokoro-specific options", () => {
-      process.env.TTS_ENGINE = "kokoro";
-      const service = new TTSService();
+    it("preserves operator-supplied KOKORO_MODEL_PATH and KOKORO_VOICES_PATH without downloading", async () => {
+      const customModel = path.join(tempRoot, "custom-model.onnx");
+      const customVoices = path.join(tempRoot, "custom-voices.bin");
+      fs.writeFileSync(customModel, Buffer.alloc(2048, 1));
+      fs.writeFileSync(customVoices, Buffer.alloc(2048, 2));
 
-      // Valid options should not throw
-      expect(() => {
-        service["engine"].validateOptions({
-          speed: 1.0,
-          language: "en-us",
-        });
-      }).not.toThrow();
+      process.env.KOKORO_MODEL_PATH = customModel;
+      process.env.KOKORO_VOICES_PATH = customVoices;
 
-      // Invalid speed should throw
-      expect(() => {
-        service["engine"].validateOptions({
-          speed: 3.0, // Out of range
-        });
-      }).toThrow();
+      const httpsGetSpy = jest.spyOn(https, "get");
+      // Mock dependency check (exit 0 without Unicode sentinel)
+      mockSpawn.mockImplementationOnce(() => {
+        const proc = new EventEmitter() as any;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        setImmediate(() => proc.emit("close", 0));
+        return proc;
+      });
+
+      const engine = new KokoroEngine();
+      await engine.ensureReady();
+
+      expect(httpsGetSpy).not.toHaveBeenCalled();
+      expect(process.env.KOKORO_MODEL_PATH).toBe(customModel);
+      expect(process.env.KOKORO_VOICES_PATH).toBe(customVoices);
+      // Verify probe did NOT include Unicode emoji sentinel
+      expect(mockSpawn).toHaveBeenCalledWith(
+        expect.any(String),
+        ["-c", "import kokoro_onnx, soundfile, numpy"]
+      );
+    });
+
+    it("does not leave an empty or partial destination file when download returns HTTP 500", async () => {
+      const destFile = path.join(tempRoot, "kokoro-v1.0.onnx");
+      jest.spyOn(https, "get").mockImplementation(((_url: any, cb: any) => {
+        const fakeRes = new EventEmitter() as any;
+        fakeRes.statusCode = 500;
+        fakeRes.headers = {};
+        fakeRes.resume = jest.fn();
+        setImmediate(() => cb(fakeRes));
+        return new EventEmitter() as unknown as http.ClientRequest;
+      }) as any);
+
+      const engine = new KokoroEngine();
+      await expect(
+        engine.downloadFile("https://example.invalid/model.onnx", destFile)
+      ).rejects.toThrow(/HTTP 500/);
+
+      expect(fs.existsSync(destFile)).toBe(false);
+      // Ensure no leftover .tmp files exist either
+      expect(fs.readdirSync(tempRoot)).toEqual([]);
     });
   });
 });

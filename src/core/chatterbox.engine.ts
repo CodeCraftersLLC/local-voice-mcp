@@ -1,185 +1,365 @@
-import { spawn } from "child_process";
+import { ChildProcess, spawn } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import { logger } from "../utils/logger";
 import { loadUserConfig } from "../utils/user-config";
-import { ITTSEngine, TTSOptions, TTSEngineStatus } from "./tts-engine.interface";
+import {
+  allocateUniqueAudioFile,
+  getConfiguredAudioRootDir,
+  isPathInsideRoot,
+  isUncOrDevicePath,
+  validateContainedAudioPath,
+} from "../utils/audio-root";
+import { resolvePythonExecutable } from "../utils/python-discovery";
+import {
+  runSynthesisProcess,
+  terminateChildProcess,
+} from "../utils/child-process-runner";
+import {
+  ITTSEngine,
+  SynthesisExecutionOptions,
+  TTSOptions,
+  TTSEngineStatus,
+} from "./tts-engine.interface";
+import { COMMON_CONSTANTS } from "./tts-constants";
+
+const ALLOWED_REFERENCE_EXTENSIONS: readonly string[] =
+  COMMON_CONSTANTS.ALLOWED_AUDIO_EXTENSIONS;
 
 export class ChatterboxEngine implements ITTSEngine {
   readonly engineName = "chatterbox";
-  
+
   private pythonPath: string;
   private scriptPath: string;
+  private packageRoot: string;
   private bundledReferenceAudioPath: string;
   private envReady: boolean = false;
+  private lastInitError?: string;
+  private activeChildren: Set<ChildProcess> = new Set();
 
   constructor() {
     this.pythonPath = this.resolvePythonPath();
-    this.scriptPath = path.join(__dirname, "../../scripts/tts_runner.py");
+    this.packageRoot = path.resolve(__dirname, "../..");
+    this.scriptPath = path.join(this.packageRoot, "scripts/tts_runner.py");
     this.bundledReferenceAudioPath = path.join(
-      __dirname,
-      "../../female-reference-voice.wav"
+      this.packageRoot,
+      "female-reference-voice.wav"
     );
   }
 
   private resolvePythonPath(): string {
-    // Allow overriding Python path via environment variable
-    // This is useful when using a conda environment with specific dependencies
-    const envPythonPath = process.env.PYTHON_PATH || process.env.CHATTERBOX_PYTHON_PATH;
-    if (envPythonPath) {
-      return envPythonPath;
-    }
-    return "python3";
+    return resolvePythonExecutable([
+      process.env.PYTHON_PATH,
+      process.env.CHATTERBOX_PYTHON_PATH,
+    ]);
   }
 
   /**
-   * Get the path to the bundled reference audio file
-   * Public for testing purposes
+   * Get the path to the bundled reference audio file.
+   * Public for testing purposes.
    */
   public getBundledReferenceAudioPath(): string {
     return this.bundledReferenceAudioPath;
   }
 
+  /**
+   * Probe the configured Python interpreter, runner script, and selected backend
+   * imports (MLX or PyTorch + Chatterbox). Only marks the engine ready when the
+   * probe succeeds.
+   */
   async ensureReady(): Promise<void> {
-    // Implementation remains the same
-    this.envReady = true;
-    return Promise.resolve();
+    this.pythonPath = this.resolvePythonPath();
+
+    if (!fs.existsSync(this.scriptPath)) {
+      const msg = `Chatterbox runner script not found at: ${this.scriptPath}`;
+      this.envReady = false;
+      this.lastInitError = msg;
+      throw new Error(msg);
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let stderrOutput = "";
+      let stdoutOutput = "";
+
+      const probe = spawn(this.pythonPath, [this.scriptPath, "--check-env"], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      const timer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        try {
+          probe.kill("SIGTERM");
+        } catch {
+          // Ignore
+        }
+        const msg = `Chatterbox environment check timed out using interpreter "${this.pythonPath}"`;
+        this.envReady = false;
+        this.lastInitError = msg;
+        reject(new Error(msg));
+      }, 15_000);
+      if (typeof timer.unref === "function") {
+        timer.unref();
+      }
+
+      if (probe.stdout) {
+        probe.stdout.on("data", (d: Buffer | string) => {
+          stdoutOutput += d.toString();
+        });
+      }
+      if (probe.stderr) {
+        probe.stderr.on("data", (d: Buffer | string) => {
+          stderrOutput += d.toString();
+        });
+      }
+
+      probe.on("error", (err: Error) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        const msg = `Configured Python interpreter "${this.pythonPath}" could not be executed: ${err.message}`;
+        this.envReady = false;
+        this.lastInitError = msg;
+        reject(new Error(msg));
+      });
+
+      probe.on("close", (code: number | null) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        if (code === 0) {
+          this.envReady = true;
+          this.lastInitError = undefined;
+          logger.log(
+            `[ChatterboxEngine] Readiness probe succeeded (${stdoutOutput.trim() || "ok"})`
+          );
+          resolve();
+        } else {
+          const detail =
+            stderrOutput.trim() ||
+            stdoutOutput.trim() ||
+            `exited with code ${code}`;
+          const msg = `Chatterbox backend is not ready (${this.pythonPath}): ${detail}`;
+          this.envReady = false;
+          this.lastInitError = msg;
+          reject(new Error(msg));
+        }
+      });
+    });
   }
 
   async getStatus(): Promise<TTSEngineStatus> {
     return {
       ready: this.envReady,
+      ...(this.lastInitError && { error: this.lastInitError }),
       capabilities: [
         "voice-cloning",
         "paralinguistic-tags",
         "reference-audio",
         "cross-platform",
-        "multi-architecture"
+        "multi-architecture",
       ],
       version: "0.2.0",
-      engineName: this.engineName
+      engineName: this.engineName,
     };
   }
 
   validateOptions(options: TTSOptions): void {
-    // Chatterbox Turbo no longer uses exaggeration or cfg_weight parameters
-    // These have been replaced by paralinguistic tags embedded in the text
-    // e.g., "[laugh]", "[sigh]", "[cough]", etc.
-    // No validation needed for the current parameters
+    if (options === null || typeof options !== "object" || Array.isArray(options)) {
+      throw new Error("Options must be an object");
+    }
+    if (
+      options.referenceAudio !== undefined &&
+      typeof options.referenceAudio !== "string"
+    ) {
+      throw new Error("referenceAudio must be a string");
+    }
   }
 
   async shutdown(): Promise<void> {
-    // No resources to clean up for Chatterbox
     this.envReady = false;
-    return Promise.resolve();
+    const children = Array.from(this.activeChildren);
+    await Promise.all(children.map((child) => terminateChildProcess(child)));
+    this.activeChildren.clear();
   }
 
   /**
-   * Sanitize non-file arguments (removes slashes)
-   * Public for testing purposes
+   * Sanitize speech text for synthesis over stdin.
+   * Accepts full Unicode prose, newlines, slashes, double dashes, and smart quotes;
+   * rejects embedded NUL bytes and empty/control-only inputs.
    */
-  public sanitizeArg(val: any, allowEmpty: boolean = false): string {
+  public sanitizeText(val: unknown): string {
+    if (typeof val !== "string") {
+      throw new Error("Text must be a non-empty string");
+    }
+    if (val.includes("\0")) {
+      throw new Error("Text cannot contain NUL bytes");
+    }
+    // Strip disallowed ASCII control characters while preserving \t, \n, \r and all Unicode
+    const cleaned = val
+      .replace(/[\x01-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "")
+      .trim();
+    if (cleaned.length === 0) {
+      throw new Error("Text must be a non-empty string");
+    }
+    return cleaned;
+  }
+
+  /**
+   * Backwards-compatible argument sanitizer for non-file values.
+   * Rejects embedded NUL bytes and empty values (unless allowEmpty is true),
+   * while accepting ordinary Unicode text.
+   */
+  public sanitizeArg(val: unknown, allowEmpty: boolean = false): string {
     if (typeof val !== "string" && typeof val !== "number") {
       throw new Error("Argument must be a string or number");
     }
     const strVal = String(val);
-    if (!allowEmpty && strVal.length === 0) {
+    if (strVal.includes("\0")) {
+      throw new Error("Argument cannot contain NUL bytes");
+    }
+    if (!allowEmpty && strVal.trim().length === 0) {
       throw new Error("Argument cannot be empty");
     }
-    if (strVal.length === 0 && allowEmpty) {
-      return strVal;
-    }
-    if (strVal.includes("--")) {
-      throw new Error("Argument cannot contain double dashes");
-    }
-    if (strVal.includes("/") || strVal.includes("\\")) {
-      throw new Error("Argument cannot contain slashes");
-    }
-    // Allow common punctuation for TTS: letters, numbers, spaces, and common punctuation
-    // Includes: ! ? . , ; : ' " ( ) [ ] { } - _ = + @ # $ % & * ~ ` ^ | < >
-    if (/^[a-zA-Z0-9 _\-.,=:!?;'"()\[\]{}+@#$%&*~`^|<>]*$/.test(strVal)) {
-      return strVal;
-    } else {
-      throw new Error("Invalid characters in argument");
-    }
+    return strVal;
   }
 
   /**
-   * Validate audio file path with security checks (restrictive - for temp files only)
-   * Public for testing purposes
+   * Validate an audio file path strictly contained inside the private owned audio root.
+   * Public for testing purposes.
    */
   public validateAudioPath(filePath: string): string {
-    const resolvedPath = path.resolve(filePath);
-    const normalizedPath = path.normalize(resolvedPath);
-
-    if (normalizedPath.includes("..")) {
+    if (!filePath || typeof filePath !== "string" || filePath.includes("..")) {
       throw new Error(`Path traversal detected: ${filePath}`);
     }
 
-    // Restrict to temporary directory only
-    const tempDir = path.resolve(os.tmpdir());
-    if (
-      !normalizedPath.startsWith(tempDir + path.sep) &&
-      normalizedPath !== tempDir
-    ) {
+    const ext = path.extname(filePath).toLowerCase();
+    if (!ALLOWED_REFERENCE_EXTENSIONS.includes(ext)) {
       throw new Error(
-        `Access restricted to temporary directory only: ${tempDir}`
-      );
-    }
-
-    if (!fs.existsSync(normalizedPath)) {
-      throw new Error(`File not found: ${normalizedPath}`);
-    }
-
-    const stats = fs.statSync(normalizedPath);
-    if (!stats.isFile()) {
-      throw new Error(`Path is not a file: ${normalizedPath}`);
-    }
-
-    const ext = path.extname(normalizedPath).toLowerCase();
-    const allowedExtensions = [".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"];
-    if (!allowedExtensions.includes(ext)) {
-      throw new Error(
-        `Unsupported audio format: ${ext}. Allowed: ${allowedExtensions.join(
+        `Unsupported audio format: ${ext}. Allowed: ${ALLOWED_REFERENCE_EXTENSIONS.join(
           ", "
         )}`
       );
     }
 
-    return normalizedPath;
+    const { canonicalPath } = validateContainedAudioPath(filePath, "chatterbox");
+    return canonicalPath;
+  }
+
+  private getApprovedReferenceRoots(): string[] {
+    const explicitRoot =
+      process.env.TTS_REFERENCE_AUDIO_DIR?.trim() ||
+      process.env.CHATTERBOX_REFERENCE_AUDIO_DIR?.trim();
+    if (explicitRoot) {
+      if (isUncOrDevicePath(explicitRoot) || explicitRoot.includes("\0")) {
+        throw new Error(
+          `Invalid TTS_REFERENCE_AUDIO_DIR configuration: ${explicitRoot}`
+        );
+      }
+      return [path.resolve(explicitRoot)];
+    }
+
+    return [
+      this.packageRoot,
+      getConfiguredAudioRootDir("chatterbox"),
+      os.homedir(),
+      process.cwd(),
+    ];
+  }
+
+  private isInsideAnyRoot(targetPath: string, roots: string[]): boolean {
+    const resolvedTarget = path.resolve(targetPath);
+    for (const root of roots) {
+      const resolvedRoot = path.resolve(root);
+      if (resolvedTarget === resolvedRoot || isPathInsideRoot(resolvedTarget, resolvedRoot)) {
+        return true;
+      }
+      try {
+        if (typeof fs.realpathSync === "function") {
+          const realRoot = fs.realpathSync(resolvedRoot);
+          if (resolvedTarget === realRoot || isPathInsideRoot(resolvedTarget, realRoot)) {
+            return true;
+          }
+        }
+      } catch {
+        // Ignore non-existent optional root
+      }
+    }
+    return false;
   }
 
   /**
-   * Validate reference audio file path with relaxed security checks
-   * Allows access to any user-accessible audio file on the system
-   * Public for testing purposes
+   * Validate reference audio file path before any filesystem access:
+   * - Rejects UNC/device paths and path traversal BEFORE touching the filesystem
+   * - Validates audio file extension BEFORE touching the filesystem
+   * - Restricts caller-supplied paths to approved local roots (and prevents symlink escape)
    */
-  public validateReferenceAudioPath(filePath: string): string {
-    if (!filePath || typeof filePath !== "string") {
+  public validateReferenceAudioPath(
+    filePath: string,
+    isOperatorConfigured: boolean = false
+  ): string {
+    if (!filePath || typeof filePath !== "string" || filePath.trim().length === 0) {
       throw new Error("Reference audio path must be a non-empty string");
     }
 
-    // Security: Prevent path traversal attacks by disallowing parent directory sequences
-    if (filePath.includes("..")) {
+    if (filePath.includes("\0")) {
+      throw new Error("Reference audio path cannot contain NUL bytes");
+    }
+
+    // Reject Windows UNC / network shares / device paths BEFORE any filesystem access
+    if (isUncOrDevicePath(filePath)) {
+      throw new Error(
+        "Network (UNC) and device paths are not allowed for reference audio"
+      );
+    }
+
+    // Reject path traversal segments
+    if (filePath.split(/[/\\]/).includes("..")) {
       throw new Error(
         "Path traversal sequences (..) are not allowed in reference audio paths"
       );
     }
 
-    // Resolve to absolute path to handle relative paths properly
+    // Validate extension BEFORE any filesystem call
+    const ext = path.extname(filePath).toLowerCase();
+    if (!ALLOWED_REFERENCE_EXTENSIONS.includes(ext)) {
+      throw new Error(
+        `Unsupported reference audio format: ${ext}. Supported formats: ${ALLOWED_REFERENCE_EXTENSIONS.join(
+          ", "
+        )}. File: ${filePath}`
+      );
+    }
+
     const resolvedPath = path.resolve(filePath);
     const normalizedPath = path.normalize(resolvedPath);
 
-    // Check if file exists
+    // Enforce approved local root containment BEFORE any filesystem access for caller-supplied paths
+    const approvedRoots = this.getApprovedReferenceRoots();
+    if (
+      !isOperatorConfigured &&
+      normalizedPath !== path.normalize(this.bundledReferenceAudioPath) &&
+      !this.isInsideAnyRoot(normalizedPath, approvedRoots)
+    ) {
+      throw new Error(
+        `Reference audio path is outside approved local directories: ${filePath}`
+      );
+    }
+
     if (!fs.existsSync(normalizedPath)) {
       throw new Error(
         `Reference audio file not found: ${filePath} (resolved to: ${normalizedPath})`
       );
     }
 
-    // Check if it's actually a file
-    let stats;
+    let stats: fs.Stats;
     try {
       stats = fs.statSync(normalizedPath);
     } catch (error) {
@@ -196,55 +376,60 @@ export class ChatterboxEngine implements ITTSEngine {
       );
     }
 
-    // Validate file extension
-    const ext = path.extname(normalizedPath).toLowerCase();
-    const allowedExtensions = [".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"];
-    if (!allowedExtensions.includes(ext)) {
+    // Verify canonical realpath (catches symlinks escaping approved local roots)
+    let canonicalPath = normalizedPath;
+    if (typeof fs.realpathSync === "function") {
+      try {
+        canonicalPath = fs.realpathSync(normalizedPath);
+      } catch {
+        canonicalPath = normalizedPath;
+      }
+    }
+
+    if (
+      !isOperatorConfigured &&
+      canonicalPath !== path.normalize(this.bundledReferenceAudioPath) &&
+      !this.isInsideAnyRoot(canonicalPath, approvedRoots)
+    ) {
       throw new Error(
-        `Unsupported reference audio format: ${ext}. Supported formats: ${allowedExtensions.join(
-          ", "
-        )}. File: ${filePath}`
+        `Reference audio path resolves outside approved local directories: ${filePath}`
       );
     }
 
-    logger.log(`Validated reference audio file: ${normalizedPath}`);
-    return normalizedPath;
+    logger.log("Validated reference audio file");
+    return canonicalPath;
   }
 
-  async synthesize(text: string, options: TTSOptions): Promise<string> {
-    if (typeof text !== "string" || text.trim().length === 0) {
-      throw new Error("Text must be a non-empty string");
-    }
+  async synthesize(
+    text: string,
+    options: TTSOptions = {},
+    execOptions?: SynthesisExecutionOptions
+  ): Promise<string> {
+    this.validateOptions(options);
+    const cleanedText = this.sanitizeText(text);
 
     const maxCharacters = parseInt(
-      process.env.CHATTERBOX_MAX_CHARACTERS || "2000"
+      process.env.CHATTERBOX_MAX_CHARACTERS || "2000",
+      10
     );
-    if (text.length > maxCharacters) {
+    if (cleanedText.length > maxCharacters) {
       throw new Error(
-        `Text exceeds maximum character limit of ${maxCharacters} characters. Current length: ${text.length}`
+        `Text exceeds maximum character limit of ${maxCharacters} characters. Current length: ${cleanedText.length}`
       );
     }
 
-    const referenceAudio =
-      options?.referenceAudio || process.env.CHATTERBOX_REFERENCE_AUDIO || "";
+    const callerReferenceAudio = options?.referenceAudio;
+    const envReferenceAudio = process.env.CHATTERBOX_REFERENCE_AUDIO || "";
+    const referenceAudio = callerReferenceAudio || envReferenceAudio;
+    const isOperatorReference = !callerReferenceAudio && Boolean(envReferenceAudio);
 
-    // Create output directory if it doesn't exist
-    const outputDir =
-      process.env.CHATTERBOX_OUTPUT_DIR ||
-      path.join(os.tmpdir(), "local-voice-mcp");
-    if (!fs.existsSync(outputDir)) {
-      fs.mkdirSync(outputDir, { recursive: true });
-    }
-
-    const outputFile = path.join(outputDir, `tts-${Date.now()}.wav`);
-
-    // Validate reference audio path using relaxed validator (allows system-wide access)
     let validatedReferenceAudio = "";
     if (referenceAudio) {
       try {
-        validatedReferenceAudio =
-          this.validateReferenceAudioPath(referenceAudio);
-        logger.log(`Using reference audio file: ${validatedReferenceAudio}`);
+        validatedReferenceAudio = this.validateReferenceAudioPath(
+          referenceAudio,
+          isOperatorReference
+        );
       } catch (error) {
         const message =
           error instanceof Error ? error.message : "Unknown error";
@@ -255,9 +440,6 @@ export class ChatterboxEngine implements ITTSEngine {
       }
     }
 
-    // If no valid reference audio is specified, try to use the bundled reference audio
-    // unless male voice is enabled via ~/.local-voice-mcp/config.json (useMaleVoice, takes precedence)
-    // or the USE_MALE_VOICE environment variable.
     if (!validatedReferenceAudio) {
       const userConfig = loadUserConfig();
       const useMaleVoice =
@@ -273,9 +455,6 @@ export class ChatterboxEngine implements ITTSEngine {
         try {
           if (fs.existsSync(this.bundledReferenceAudioPath)) {
             validatedReferenceAudio = this.bundledReferenceAudioPath;
-            logger.log(
-              `Using bundled reference audio file: ${validatedReferenceAudio}`
-            );
           } else {
             logger.warn(
               `Bundled reference audio not found at: ${this.bundledReferenceAudioPath}. Using default voice.`
@@ -291,73 +470,23 @@ export class ChatterboxEngine implements ITTSEngine {
       }
     }
 
-    // Prepare arguments for the Python script
-    // Note: Chatterbox Turbo uses paralinguistic tags in text instead of exaggeration/cfg_weight
-    const args = [
-      this.scriptPath,
-      "--text",
-      this.sanitizeArg(text),
-      "--output",
-      outputFile,
-    ];
+    const outputFile = allocateUniqueAudioFile("tts", "chatterbox");
 
-    // Only include --reference_audio if we have a valid reference audio file
+    // Pass speech text over stdin (never in process argv or logs)
+    const args = [this.scriptPath, "--text-stdin", "--output", outputFile];
     if (validatedReferenceAudio) {
       args.push("--reference_audio", validatedReferenceAudio);
     }
 
-    logger.log("Python path:", this.pythonPath);
-    logger.log("Script path:", this.scriptPath);
-    logger.log("Arguments:", args);
-
-    return new Promise<string>((resolve, reject) => {
-      const childProcess = spawn(this.pythonPath, args);
-
-      let stderrData = "";
-      let stdoutData = "";
-
-      if (childProcess.stderr) {
-        childProcess.stderr.on("data", (data) => {
-          const chunk = data.toString();
-          stderrData += chunk;
-          logger.log("TTS stderr:", chunk.trim());
-        });
-      }
-
-      if (childProcess.stdout) {
-        childProcess.stdout.on("data", (data) => {
-          const chunk = data.toString();
-          stdoutData += chunk;
-          logger.log("TTS stdout:", chunk.trim());
-        });
-      }
-
-      childProcess.on("error", (error) => {
-        logger.error("TTS process error:", error);
-        reject(error);
-      });
-
-      const startTime = Date.now();
-      logger.log("TTS process started. Waiting for completion...");
-
-      childProcess.on("close", (code) => {
-        const duration = Date.now() - startTime;
-        logger.log(`TTS process closed with code ${code} after ${duration}ms`);
-        if (code === 0 && fs.existsSync(outputFile)) {
-          logger.log(`TTS synthesis completed successfully in ${duration}ms`);
-          logger.log("Output file exists:", outputFile);
-          resolve(outputFile);
-        } else {
-          logger.error(
-            `TTS synthesis failed after ${duration}ms with code ${code}`
-          );
-          logger.error("Error output (stderr):", stderrData);
-          logger.error("Standard output (stdout):", stdoutData);
-          logger.error("Output file exists:", fs.existsSync(outputFile));
-          reject(new Error("TTS synthesis failed"));
-        }
-      });
+    return runSynthesisProcess({
+      engineName: this.engineName,
+      pythonPath: this.pythonPath,
+      args,
+      stdinText: cleanedText,
+      outputFile,
+      activeChildren: this.activeChildren,
+      signal: execOptions?.signal,
+      timeoutMs: execOptions?.timeoutMs,
     });
   }
 }
-

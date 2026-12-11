@@ -1,6 +1,6 @@
 /**
  * TTS Engine Interface
- * 
+ *
  * Defines a common contract for all TTS engines to implement.
  * This enables a plugin-based architecture where different TTS
  * engines can be swapped without changing application code.
@@ -21,8 +21,15 @@ export interface TTSOptions {
   // "[laugh]", "[sigh]", "[cough]", "[chuckle]", "[gasp]", "[groan]", etc.
 }
 
+export interface SynthesisExecutionOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
 export interface TTSEngineStatus {
   ready: boolean;
+  initializing?: boolean;
+  error?: string;
   capabilities: string[];
   version?: string;
   engineName: string;
@@ -47,9 +54,14 @@ export interface ITTSEngine {
    * Synthesize text to speech
    * @param text - Text to synthesize
    * @param options - Engine-specific options
+   * @param execOptions - Optional cancellation signal and deadline
    * @returns Path to generated audio file
    */
-  synthesize(text: string, options: TTSOptions): Promise<string>;
+  synthesize(
+    text: string,
+    options: TTSOptions,
+    execOptions?: SynthesisExecutionOptions
+  ): Promise<string>;
 
   /**
    * Get engine capabilities and status
@@ -63,8 +75,7 @@ export interface ITTSEngine {
   validateOptions(options: TTSOptions): void;
 
   /**
-   * Cleanup resources when engine is no longer needed
+   * Cleanup resources and terminate active workers when engine is no longer needed
    */
   shutdown(): Promise<void>;
 }
-

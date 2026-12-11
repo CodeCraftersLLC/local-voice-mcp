@@ -11,54 +11,39 @@ import {
   loadRawUserConfigStrict,
   loadUserConfig,
 } from "./utils/user-config";
+import { resolvePythonExecutable } from "./utils/python-discovery";
 
-interface RecordedPidInfo {
+export interface RecordedPidInfo {
   pid: number;
   scriptPath?: string;
+  processStartTime?: string;
 }
 
 const PYTHON_BIN_REGEX = /^(python(\d+(\.\d+)*)?w?|py)(\.exe)?$/i;
 
-function resolveInterpreterExecutable(candidate: string): string | null {
-  const probe = spawnSync(
-    candidate,
-    ["-c", "import sys; print(sys.executable)"],
-    { encoding: "utf-8", timeout: 5000 }
-  );
-  if (!probe.error && probe.status === 0 && typeof probe.stdout === "string") {
-    const resolved = probe.stdout.trim();
-    if (resolved.length > 0) {
-      return resolved;
-    }
-    return candidate;
-  }
-  return null;
-}
+// Python flags that consume the next argv token as their value
+const PYTHON_FLAGS_WITH_VALUE = new Set(["-W", "-X"]);
+// Python flags that run code/modules instead of a script path
+const PYTHON_NON_SCRIPT_FLAGS = new Set(["-c", "-m"]);
 
 function resolvePythonPath(): string {
-  const explicit =
-    process.env.TRAY_PYTHON_PATH ||
-    process.env.PYTHON_PATH ||
-    process.env.CHATTERBOX_PYTHON_PATH;
-  if (explicit) {
-    // Resolve launchers/shims (e.g. py.exe on Windows) to the actual Python executable
-    // so spawned child.pid matches the Python process writing tray.pid and the ready marker.
-    return resolveInterpreterExecutable(explicit) || explicit;
-  }
+  return resolvePythonExecutable([
+    process.env.TRAY_PYTHON_PATH,
+    process.env.PYTHON_PATH,
+    process.env.CHATTERBOX_PYTHON_PATH,
+  ]);
+}
 
-  const candidates =
-    process.platform === "win32"
-      ? ["python", "py", "python3"]
-      : ["python3", "python"];
-
-  for (const candidate of candidates) {
-    const resolved = resolveInterpreterExecutable(candidate);
-    if (resolved) {
-      return resolved;
+function getPackageVersion(): string {
+  try {
+    const pkg = require("../package.json");
+    if (pkg && typeof pkg.version === "string") {
+      return pkg.version;
     }
+  } catch {
+    // Fallback
   }
-
-  return process.platform === "win32" ? "python" : "python3";
+  return "0.0.0-dev";
 }
 
 function getPidFilePath(): string {
@@ -94,40 +79,206 @@ function tokenizeCommandLine(cmdline: string): string[] {
   return tokens;
 }
 
-function escapeRegExp(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/**
+ * Query a platform-specific process creation identity string for `pid` to
+ * defend against PID reuse in tray signaling and config lock reclamation.
+ */
+export function getProcessStartTime(pid: number): string | null {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return null;
+  }
+
+  try {
+    if (process.platform === "linux") {
+      const statPath = `/proc/${pid}/stat`;
+      if (fs.existsSync(statPath)) {
+        const raw = fs.readFileSync(statPath, "utf-8");
+        const closeParenIdx = raw.lastIndexOf(")");
+        if (closeParenIdx !== -1) {
+          // Fields after ") " start at field 3 (state); field 22 (starttime) is index 19
+          const rest = raw.slice(closeParenIdx + 1).trim().split(/\s+/);
+          if (rest.length > 19 && /^\d+$/.test(rest[19])) {
+            return `linux:${rest[19]}`;
+          }
+        }
+      }
+      return null;
+    }
+
+    if (process.platform === "win32") {
+      const probe = spawnSync(
+        "powershell",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p -and $p.CreationDate) { $p.CreationDate.ToUniversalTime().ToString('o') }`,
+        ],
+        { encoding: "utf-8", timeout: 10000 }
+      );
+      if (
+        !probe.error &&
+        probe.status === 0 &&
+        typeof probe.stdout === "string"
+      ) {
+        const val = probe.stdout.trim();
+        if (val.length > 0) {
+          return `win32:${val}`;
+        }
+      }
+      return null;
+    }
+
+    // macOS / BSD
+    const probe = spawnSync("ps", ["-p", String(pid), "-o", "lstart="], {
+      encoding: "utf-8",
+      timeout: 3000,
+    });
+    if (
+      !probe.error &&
+      probe.status === 0 &&
+      typeof probe.stdout === "string"
+    ) {
+      const normalized = probe.stdout.trim().replace(/\s+/g, " ");
+      if (normalized.length > 0) {
+        return `posix:${normalized}`;
+      }
+    }
+  } catch {
+    // Ignore probe errors
+  }
+  return null;
 }
 
-function argvMatchesTray(argv: string[], expectedScriptPath: string): boolean {
+/**
+ * Extract the script path executed by a Python invocation (first positional
+ * argument after the interpreter and its leading flags). Returns null if the
+ * interpreter was invoked with `-c` or `-m` or has no script path.
+ */
+export function extractExecutedPythonScript(argv: string[]): string | null {
   if (argv.length < 2) {
-    return false;
+    return null;
   }
 
   const exeBase = path.basename(argv[0]);
   if (!PYTHON_BIN_REGEX.test(exeBase)) {
-    return false;
+    return null;
   }
 
-  const expectedNorm = normalizePathForCompare(expectedScriptPath);
-  for (let i = 1; i < argv.length; i++) {
+  let i = 1;
+  while (i < argv.length) {
     const token = argv[i];
-    if (!token || token.startsWith("-")) {
+    if (!token) {
+      i += 1;
       continue;
     }
-    if (normalizePathForCompare(token) === expectedNorm) {
-      return true;
+    if (token === "--") {
+      return argv[i + 1] ?? null;
     }
+    if (PYTHON_NON_SCRIPT_FLAGS.has(token)) {
+      return null;
+    }
+    if (token.startsWith("-c") || token.startsWith("-m")) {
+      return null;
+    }
+    if (PYTHON_FLAGS_WITH_VALUE.has(token)) {
+      i += 2;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      i += 1;
+      continue;
+    }
+    // First positional token is the executed script
+    return token;
   }
-  return false;
+
+  return null;
 }
 
-function rawArgsContainsScriptPath(
-  rawArgs: string,
+export function argvMatchesTray(
+  argv: string[],
   expectedScriptPath: string
 ): boolean {
-  if (!rawArgs) {
+  const executedScript = extractExecutedPythonScript(argv);
+  if (!executedScript) {
     return false;
   }
+  return (
+    normalizePathForCompare(executedScript) ===
+    normalizePathForCompare(expectedScriptPath)
+  );
+}
+
+/**
+ * Space-safe check against unquoted POSIX `ps -o args=` output paired with
+ * `ps -o comm=`. Verifies the script path appears at the executed-script
+ * position immediately after the interpreter and optional leading Python flags
+ * (not as a later argument to another Python script such as a formatter).
+ */
+function posixArgsMatchesTrayAtScriptPosition(
+  rawArgs: string,
+  comm: string,
+  expectedScriptPath: string
+): boolean {
+  const trimmedComm = comm.trim();
+  const exeBase = path.basename(trimmedComm);
+  if (!PYTHON_BIN_REGEX.test(exeBase)) {
+    return false;
+  }
+
+  let remainder = rawArgs.trim();
+  if (!remainder) {
+    return false;
+  }
+
+  // Strip the leading executable path (handles spaces in interpreter path)
+  if (remainder.startsWith(trimmedComm)) {
+    remainder = remainder.slice(trimmedComm.length);
+    if (remainder.length > 0 && !/^\s/.test(remainder)) {
+      return false;
+    }
+  } else {
+    // Fallback: strip first whitespace-delimited token if comm was truncated
+    const firstSpace = remainder.search(/\s/);
+    if (firstSpace === -1) {
+      return false;
+    }
+    const firstTokenBase = path.basename(remainder.slice(0, firstSpace));
+    if (!PYTHON_BIN_REGEX.test(firstTokenBase)) {
+      return false;
+    }
+    remainder = remainder.slice(firstSpace);
+  }
+
+  // Skip leading Python flags (e.g. -B, -u, -W ignore)
+  while (true) {
+    remainder = remainder.trimStart();
+    if (!remainder.startsWith("-")) {
+      break;
+    }
+    const flagMatch = /^(\S+)(?:\s+|$)/.exec(remainder);
+    if (!flagMatch) {
+      return false;
+    }
+    const flag = flagMatch[1];
+    if (
+      PYTHON_NON_SCRIPT_FLAGS.has(flag) ||
+      flag.startsWith("-c") ||
+      flag.startsWith("-m")
+    ) {
+      return false;
+    }
+    remainder = remainder.slice(flagMatch[0].length);
+    if (PYTHON_FLAGS_WITH_VALUE.has(flag)) {
+      const valMatch = /^\S+(?:\s+|$)/.exec(remainder.trimStart());
+      if (!valMatch) {
+        return false;
+      }
+      remainder = remainder.trimStart().slice(valMatch[0].length);
+    }
+  }
+
   const candidates = new Set<string>([
     expectedScriptPath,
     path.resolve(expectedScriptPath),
@@ -136,15 +287,18 @@ function rawArgsContainsScriptPath(
   try {
     candidates.add(fs.realpathSync(expectedScriptPath));
   } catch {
-    // Ignore if path no longer exists
+    // Ignore
   }
 
   for (const candidate of candidates) {
     if (!candidate) {
       continue;
     }
-    const pattern = new RegExp(`(?:^|\\s)${escapeRegExp(candidate)}(?:\\s|$)`);
-    if (pattern.test(rawArgs)) {
+    if (
+      remainder === candidate ||
+      (remainder.startsWith(candidate) &&
+        /^\s/.test(remainder.slice(candidate.length)))
+    ) {
       return true;
     }
   }
@@ -160,11 +314,11 @@ function commandLineMatchesTray(
     return false;
   }
   if (comm !== undefined) {
-    const exeBase = path.basename(comm.trim());
-    if (!PYTHON_BIN_REGEX.test(exeBase)) {
-      return false;
-    }
-    return rawArgsContainsScriptPath(cmdline, expectedScriptPath);
+    return posixArgsMatchesTrayAtScriptPosition(
+      cmdline,
+      comm,
+      expectedScriptPath
+    );
   }
   return argvMatchesTray(tokenizeCommandLine(cmdline.trim()), expectedScriptPath);
 }
@@ -181,22 +335,37 @@ function isPidRunning(pid: number): boolean {
   }
 }
 
-type ProcessIdentityCheck = "match" | "not_running" | "mismatch" | "unknown";
+export type ProcessIdentityCheck =
+  | "match"
+  | "not_running"
+  | "mismatch"
+  | "unknown";
 
 /**
- * Verify that a live PID is a Python interpreter running the expected tray_app.py
- * script before signaling it, preventing signals to unrelated processes (e.g. an
- * editor opened on tray_app.py) or after PID reuse, while preserving paths with spaces.
+ * Verify that a live PID is a Python interpreter executing tray_app.py at the
+ * script position AND (when recorded) matches its OS process creation identity.
  */
 function verifyTrayProcess(
   pid: number,
-  expectedScriptPath?: string
+  expectedScriptPath?: string,
+  recordedStartTime?: string
 ): ProcessIdentityCheck {
   if (!isPidRunning(pid)) {
     return "not_running";
   }
 
   const targetScript = expectedScriptPath || getTrayScriptPath();
+
+  // Verify OS process creation identity first when recorded (prevents PID reuse)
+  if (recordedStartTime) {
+    const liveStartTime = getProcessStartTime(pid);
+    if (!liveStartTime) {
+      return "unknown";
+    }
+    if (liveStartTime !== recordedStartTime) {
+      return "mismatch";
+    }
+  }
 
   try {
     if (process.platform === "win32") {
@@ -210,7 +379,11 @@ function verifyTrayProcess(
         ],
         { encoding: "utf-8", timeout: 10000 }
       );
-      if (probe.error || probe.status !== 0 || typeof probe.stdout !== "string") {
+      if (
+        probe.error ||
+        probe.status !== 0 ||
+        typeof probe.stdout !== "string"
+      ) {
         return "unknown";
       }
       return commandLineMatchesTray(probe.stdout, targetScript)
@@ -218,7 +391,6 @@ function verifyTrayProcess(
         : "mismatch";
     }
 
-    // On Linux, /proc/<pid>/cmdline gives exact NUL-separated argv tokens (handles spaces)
     const procCmdline = `/proc/${pid}/cmdline`;
     if (process.platform === "linux" && fs.existsSync(procCmdline)) {
       try {
@@ -235,8 +407,6 @@ function verifyTrayProcess(
       }
     }
 
-    // On macOS / BSD, query `comm=` for exact interpreter (handles spaces in exe path)
-    // and `args=` for space-safe script path verification
     const commProbe = spawnSync("ps", ["-p", String(pid), "-o", "comm="], {
       encoding: "utf-8",
       timeout: 3000,
@@ -255,7 +425,11 @@ function verifyTrayProcess(
     ) {
       return "unknown";
     }
-    return commandLineMatchesTray(argsProbe.stdout, targetScript, commProbe.stdout)
+    return commandLineMatchesTray(
+      argsProbe.stdout,
+      targetScript,
+      commProbe.stdout
+    )
       ? "match"
       : "mismatch";
   } catch {
@@ -285,6 +459,10 @@ function readRecordedPidInfo(): RecordedPidInfo | null {
           ...(typeof parsed.scriptPath === "string" && {
             scriptPath: parsed.scriptPath,
           }),
+          ...(typeof parsed.processStartTime === "string" &&
+            parsed.processStartTime.length > 0 && {
+              processStartTime: parsed.processStartTime,
+            }),
         };
       }
       return null;
@@ -306,7 +484,11 @@ function probeRunningTray(): RunningTrayProbe {
   if (!info) {
     return { status: "not_running" };
   }
-  const identity = verifyTrayProcess(info.pid, info.scriptPath);
+  const identity = verifyTrayProcess(
+    info.pid,
+    info.scriptPath,
+    info.processStartTime
+  );
   if (identity === "match") {
     return { status: "running", info };
   }
@@ -325,7 +507,11 @@ async function stopTrayProcess(
   info: RecordedPidInfo,
   timeoutMs = 5000
 ): Promise<boolean> {
-  const identity = verifyTrayProcess(info.pid, info.scriptPath);
+  const identity = verifyTrayProcess(
+    info.pid,
+    info.scriptPath,
+    info.processStartTime
+  );
   if (identity === "not_running") {
     return true;
   }
@@ -358,13 +544,17 @@ function getConfigLockPath(): string {
   return `${getUserConfigPath()}.config.lock`;
 }
 
-function readConfigLockOwner(
-  lockPath: string
-): { pid: number | null; token: string | null } {
+interface ConfigLockOwner {
+  pid: number | null;
+  token: string | null;
+  startTime: string | null;
+}
+
+function readConfigLockOwner(lockPath: string): ConfigLockOwner {
   try {
     const data = JSON.parse(fs.readFileSync(lockPath, "utf-8"));
     if (!data || typeof data !== "object") {
-      return { pid: null, token: null };
+      return { pid: null, token: null, startTime: null };
     }
     const pid =
       typeof data.pid === "number" && Number.isInteger(data.pid) && data.pid > 0
@@ -374,9 +564,13 @@ function readConfigLockOwner(
       typeof data.token === "string" && data.token.length > 0
         ? data.token
         : null;
-    return { pid, token };
+    const startTime =
+      typeof data.startTime === "string" && data.startTime.length > 0
+        ? data.startTime
+        : null;
+    return { pid, token, startTime };
   } catch {
-    return { pid: null, token: null };
+    return { pid: null, token: null, startTime: null };
   }
 }
 
@@ -384,12 +578,33 @@ function isConfigLockReclaimable(
   lockPath: string,
   staleAfterMs: number
 ): { reclaimable: boolean; pid: number | null; token: string | null } {
-  const { pid, token } = readConfigLockOwner(lockPath);
+  const { pid, token, startTime } = readConfigLockOwner(lockPath);
   if (pid !== null && token !== null) {
-    // Only reclaim a well-formed lock when its owner PID is definitively dead
-    return { reclaimable: !isPidRunning(pid), pid, token };
+    if (!isPidRunning(pid)) {
+      return { reclaimable: true, pid, token };
+    }
+    // Check process creation identity to detect PID reuse after a crash
+    if (startTime !== null) {
+      const liveStartTime = getProcessStartTime(pid);
+      if (liveStartTime !== null && liveStartTime !== startTime) {
+        return { reclaimable: true, pid, token };
+      }
+    }
+    // Safety valve: if a legacy lock without startTime (or unprobeable host)
+    // is far older than any valid config write, allow reclamation.
+    try {
+      const stat = fs.statSync(lockPath);
+      const maxLockAgeMs = Math.max(staleAfterMs * 4, 60_000);
+      if (startTime === null && Date.now() - stat.mtimeMs > maxLockAgeMs) {
+        return { reclaimable: true, pid, token };
+      }
+    } catch {
+      return { reclaimable: false, pid, token };
+    }
+    return { reclaimable: false, pid, token };
   }
-  // Unparseable/incomplete lock file (e.g. crash mid-write): reclaim only once aged out
+
+  // Unparseable/incomplete lock file (e.g. crash mid-write): reclaim once aged out
   try {
     const stat = fs.statSync(lockPath);
     return {
@@ -448,12 +663,12 @@ function tryReclaimStaleConfigLock(
     try {
       fs.closeSync(guardFd);
     } catch {
-      // Ignore close errors
+      // Ignore
     }
     try {
       fs.unlinkSync(reclaimGuard);
     } catch {
-      // Ignore unlink errors
+      // Ignore
     }
   }
 }
@@ -466,12 +681,18 @@ async function withConfigLock<T>(
   const lockPath = getConfigLockPath();
   const configDir = path.dirname(lockPath);
   if (!fs.existsSync(configDir)) {
-    fs.mkdirSync(configDir, { recursive: true });
+    fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
   }
 
   const deadline = Date.now() + timeoutMs;
   const token = crypto.randomBytes(16).toString("hex");
-  const payload = JSON.stringify({ pid: process.pid, token }) + "\n";
+  const startTime = getProcessStartTime(process.pid);
+  const payload =
+    JSON.stringify({
+      pid: process.pid,
+      token,
+      ...(startTime && { startTime }),
+    }) + "\n";
   let fd: number | null = null;
 
   while (fd === null) {
@@ -483,12 +704,12 @@ async function withConfigLock<T>(
         try {
           fs.closeSync(lockFd);
         } catch {
-          // Ignore close errors
+          // Ignore
         }
         try {
           fs.unlinkSync(lockPath);
         } catch {
-          // Ignore unlink errors
+          // Ignore
         }
         throw writeErr;
       }
@@ -514,79 +735,166 @@ async function withConfigLock<T>(
     try {
       fs.closeSync(fd);
     } catch {
-      // Ignore close errors
+      // Ignore
     }
     const { token: currentToken } = readConfigLockOwner(lockPath);
     if (currentToken === token) {
       try {
         fs.unlinkSync(lockPath);
       } catch {
-        // Ignore unlink errors
+        // Ignore
       }
     }
   }
 }
 
-function saveUserConfig(config: Record<string, unknown>): void {
+/**
+ * Atomically write user config via a random sibling temp file created
+ * exclusively with mode 0600, preserving restrictive permissions across edits.
+ */
+export function saveUserConfig(config: Record<string, unknown>): void {
   const configPath = getUserConfigPath();
   const configDir = path.dirname(configPath);
   if (!fs.existsSync(configDir)) {
-    fs.mkdirSync(configDir, { recursive: true });
+    fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
   }
+
   const tmpPath = path.join(
     configDir,
-    `.config-${process.pid}-${Date.now()}.json`
+    `.config-${crypto.randomBytes(12).toString("hex")}.json`
   );
-  fs.writeFileSync(tmpPath, JSON.stringify(config, null, 2) + "\n", "utf-8");
-  fs.renameSync(tmpPath, configPath);
+  const content = JSON.stringify(config, null, 2) + "\n";
+
+  const fd = fs.openSync(tmpPath, "wx", 0o600);
+  try {
+    fs.writeSync(fd, content, 0, "utf-8");
+    try {
+      fs.fsyncSync(fd);
+    } catch {
+      // Best-effort fsync
+    }
+    fs.closeSync(fd);
+    if (process.platform !== "win32") {
+      try {
+        fs.chmodSync(tmpPath, 0o600);
+      } catch {
+        // Ignore chmod failure on unsupported filesystems
+      }
+    }
+    fs.renameSync(tmpPath, configPath);
+  } catch (err) {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // May already be closed
+    }
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch {
+      // Ignore cleanup errors
+    }
+    throw err;
+  }
 }
 
+/**
+ * Check whether pystray & Pillow packages are installed WITHOUT importing GUI
+ * backends (so headless Linux sessions do not trigger pip install).
+ * After confirming installation, verifies GUI backend importability separately.
+ */
 async function ensureTrayDependencies(pythonPath: string): Promise<void> {
-  const hasDeps = await new Promise<boolean>((resolve) => {
-    const check = spawn(pythonPath, ["-c", "import pystray, PIL"], {
-      stdio: "ignore",
-    });
+  const packagesInstalled = await new Promise<boolean>((resolve) => {
+    const check = spawn(
+      pythonPath,
+      [
+        "-c",
+        "import importlib.util, sys; sys.exit(0 if (importlib.util.find_spec('pystray') and importlib.util.find_spec('PIL')) else 1)",
+      ],
+      { stdio: "ignore" }
+    );
     check.on("close", (code) => resolve(code === 0));
     check.on("error", () => resolve(false));
   });
 
-  if (hasDeps) {
-    return;
-  }
+  if (!packagesInstalled) {
+    console.error(
+      "[local-voice-mcp-tray] Installing Python tray dependencies (pystray, Pillow)..."
+    );
+    const requirementsPath = path.join(
+      __dirname,
+      "../scripts/requirements-tray.txt"
+    );
+    const packageArgs = fs.existsSync(requirementsPath)
+      ? ["-r", requirementsPath]
+      : ["pystray>=0.19.5", "Pillow>=10.0.0"];
 
-  console.error(
-    "[local-voice-mcp-tray] Installing Python tray dependencies (pystray, Pillow)..."
-  );
-  const requirementsPath = path.join(
-    __dirname,
-    "../scripts/requirements-tray.txt"
-  );
-  const packageArgs = fs.existsSync(requirementsPath)
-    ? ["-r", requirementsPath]
-    : ["pystray>=0.19.5", "Pillow>=10.0.0"];
+    const runPip = (extraArgs: string[]): Promise<boolean> =>
+      new Promise((resolve) => {
+        const pip = spawn(
+          pythonPath,
+          ["-m", "pip", "install", "-q", ...extraArgs, ...packageArgs],
+          { stdio: "inherit" }
+        );
+        pip.on("close", (code) => resolve(code === 0));
+        pip.on("error", () => resolve(false));
+      });
 
-  const runPip = (extraArgs: string[]): Promise<boolean> =>
-    new Promise((resolve) => {
-      const pip = spawn(
-        pythonPath,
-        ["-m", "pip", "install", "-q", ...extraArgs, ...packageArgs],
-        { stdio: "inherit" }
+    const installed =
+      (await runPip([])) ||
+      (await runPip(["--user", "--break-system-packages"]));
+
+    if (!installed) {
+      throw new Error(
+        `Failed to install tray dependencies using ${pythonPath}. Run manually: ${pythonPath} -m pip install pystray Pillow`
       );
-      pip.on("close", (code) => resolve(code === 0));
-      pip.on("error", () => resolve(false));
-    });
-
-  if (await runPip([])) {
-    return;
-  }
-  // Fallback for PEP 668 externally-managed Python environments (e.g., Homebrew / Ubuntu 24.04)
-  if (await runPip(["--user", "--break-system-packages"])) {
-    return;
+    }
   }
 
-  throw new Error(
-    `Failed to install tray dependencies using ${pythonPath}. Run manually: ${pythonPath} -m pip install pystray Pillow`
+  // Verify the GUI backend can actually initialize (separates missing display /
+  // backend errors from missing Python packages).
+  const backendCheck = await new Promise<{ ok: boolean; stderr: string }>(
+    (resolve) => {
+      let stderr = "";
+      const probe = spawn(
+        pythonPath,
+        [
+          "-c",
+          "import pystray, PIL; import sys; sys.exit(0 if getattr(pystray.Icon, 'HAS_MENU', True) else 2)",
+        ],
+        { stdio: ["ignore", "ignore", "pipe"] }
+      );
+      probe.stderr?.on("data", (d: Buffer | string) => {
+        stderr += d.toString();
+      });
+      probe.on("close", (code) => {
+        if (code === 0) {
+          resolve({ ok: true, stderr: "" });
+        } else if (code === 2) {
+          resolve({
+            ok: false,
+            stderr:
+              "Active pystray backend does not support tray menus (Xorg fallback). Install GTK/AppIndicator support (e.g. python3-gi and gir1.2-ayatanaappindicator3-0.1) or use CLI controls (--quiet, --volume, --status).",
+          });
+        } else {
+          resolve({ ok: false, stderr: stderr.trim() });
+        }
+      });
+      probe.on("error", (err) => {
+        resolve({ ok: false, stderr: err.message });
+      });
+    }
   );
+
+  if (!backendCheck.ok) {
+    throw new Error(
+      `Desktop GUI tray backend is unavailable (${pythonPath}): ${
+        backendCheck.stderr ||
+        "No graphical display or supported system tray backend found."
+      }`
+    );
+  }
 }
 
 function printHelp(): void {
@@ -599,27 +907,171 @@ Options:
   --quiet <on|off>          Enable or disable Quiet Mode from the command line
   --volume <0-100|default>  Set playback volume override (or 'default' to clear)
   --force                   Terminate existing tray instance and start a replacement
+  -v, --version             Show version number
   -h, --help                Show this help message
 `);
 }
 
-async function main(): Promise<void> {
-  const args = process.argv.slice(2);
+export type ParsedTrayCommand =
+  | { action: "help" }
+  | { action: "version" }
+  | { action: "status" }
+  | { action: "stop" }
+  | { action: "quiet"; enabled: boolean }
+  | { action: "volume"; value: number | null }
+  | { action: "launch"; background: boolean; force: boolean };
 
-  if (args.includes("-h") || args.includes("--help")) {
+/**
+ * Strictly validate all CLI options upfront before probing processes,
+ * installing packages, or launching any GUI process.
+ */
+export function parseTrayCliArgs(args: string[]): ParsedTrayCommand {
+  if (args.length === 0) {
+    return { action: "launch", background: false, force: false };
+  }
+
+  let help = false;
+  let version = false;
+  let status = false;
+  let stop = false;
+  let quietVal: boolean | undefined;
+  let volumeVal: number | null | undefined;
+  let background = false;
+  let force = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    switch (arg) {
+      case "-h":
+      case "--help":
+        help = true;
+        break;
+      case "-v":
+      case "--version":
+        version = true;
+        break;
+      case "--status":
+        status = true;
+        break;
+      case "--stop":
+        stop = true;
+        break;
+      case "-d":
+      case "--background":
+        background = true;
+        break;
+      case "--force":
+        force = true;
+        break;
+      case "--quiet": {
+        const next = args[++i];
+        const lower = (next ?? "").toLowerCase();
+        if (lower !== "on" && lower !== "off") {
+          throw new Error("Error: --quiet requires 'on' or 'off'");
+        }
+        quietVal = lower === "on";
+        break;
+      }
+      case "--volume": {
+        const next = args[++i];
+        if (next === undefined || next.trim() === "") {
+          throw new Error(
+            "Error: --volume requires an integer 0-100 or 'default'"
+          );
+        }
+        const raw = next.trim().toLowerCase();
+        if (raw === "default" || raw === "reset") {
+          volumeVal = null;
+        } else {
+          const parsed = /^\d+$/.test(raw) ? Number(raw) : NaN;
+          if (!Number.isInteger(parsed) || parsed < 0 || parsed > 100) {
+            throw new Error(
+              "Error: --volume must be an integer 0-100 or 'default'"
+            );
+          }
+          volumeVal = parsed;
+        }
+        break;
+      }
+      default:
+        throw new Error(
+          `Unknown option or argument: '${arg}'. Run 'local-voice-mcp-tray --help' for usage.`
+        );
+    }
+  }
+
+  if (help) {
+    return { action: "help" };
+  }
+  if (version) {
+    return { action: "version" };
+  }
+
+  const exclusiveCount =
+    Number(status) +
+    Number(stop) +
+    Number(quietVal !== undefined) +
+    Number(volumeVal !== undefined) +
+    Number(background || force);
+
+  if (exclusiveCount > 1) {
+    // Allow -d/--background combined with --force
+    const onlyLaunchFlags =
+      !status && !stop && quietVal === undefined && volumeVal === undefined;
+    if (!onlyLaunchFlags) {
+      throw new Error(
+        "Error: Conflicting options provided. Run 'local-voice-mcp-tray --help' for usage."
+      );
+    }
+  }
+
+  if (status) {
+    return { action: "status" };
+  }
+  if (stop) {
+    return { action: "stop" };
+  }
+  if (quietVal !== undefined) {
+    return { action: "quiet", enabled: quietVal };
+  }
+  if (volumeVal !== undefined) {
+    return { action: "volume", value: volumeVal };
+  }
+  return { action: "launch", background, force };
+}
+
+async function main(): Promise<void> {
+  const command = parseTrayCliArgs(process.argv.slice(2));
+
+  if (command.action === "help") {
     printHelp();
     return;
   }
 
-  if (args.includes("--status")) {
+  if (command.action === "version") {
+    console.log(getPackageVersion());
+    return;
+  }
+
+  if (command.action === "status") {
     const config = loadUserConfig();
     const quiet = getQuietModeStatus(config);
-    const trayInfo = getRunningTrayInfo();
+    const trayProbe = probeRunningTray();
+    const trayRunning: boolean | "unknown" =
+      trayProbe.status === "running"
+        ? true
+        : trayProbe.status === "unknown"
+          ? "unknown"
+          : false;
+    const trayPid =
+      trayProbe.status === "not_running" ? null : trayProbe.info.pid;
+
     console.log(
       JSON.stringify(
         {
-          trayRunning: trayInfo !== null,
-          trayPid: trayInfo?.pid ?? null,
+          trayRunning,
+          trayState: trayProbe.status,
+          trayPid,
           quietMode: quiet.active,
           ...(quiet.reason && { quietReason: quiet.reason }),
           ...(quiet.quietUntil && { quietUntil: quiet.quietUntil }),
@@ -635,56 +1087,32 @@ async function main(): Promise<void> {
     return;
   }
 
-  const quietIdx = args.indexOf("--quiet");
-  if (quietIdx !== -1) {
-    const val = (args[quietIdx + 1] || "").toLowerCase();
-    if (val !== "on" && val !== "off") {
-      console.error("Error: --quiet requires 'on' or 'off'");
-      process.exit(1);
-    }
-    const enabled = val === "on";
+  if (command.action === "quiet") {
     await withConfigLock(() => {
       const config = loadRawUserConfigStrict();
-      config.quietMode = enabled;
+      config.quietMode = command.enabled;
       config.quietUntil = null;
       saveUserConfig(config);
     });
-    console.log(`Quiet Mode ${enabled ? "enabled" : "disabled"}.`);
+    console.log(`Quiet Mode ${command.enabled ? "enabled" : "disabled"}.`);
     return;
   }
 
-  const volIdx = args.indexOf("--volume");
-  if (volIdx !== -1) {
-    const rawArg = args[volIdx + 1];
-    if (rawArg === undefined || rawArg.trim() === "") {
-      console.error("Error: --volume requires an integer 0-100 or 'default'");
-      process.exit(1);
-    }
-    const raw = rawArg.trim().toLowerCase();
-    if (raw === "default" || raw === "reset") {
-      await withConfigLock(() => {
-        const config = loadRawUserConfigStrict();
-        config.volume = null;
-        saveUserConfig(config);
-      });
-      console.log("Playback volume reset to default.");
-      return;
-    }
-    const parsed = /^\d+$/.test(raw) ? Number(raw) : NaN;
-    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 100) {
-      console.error("Error: --volume must be an integer 0-100 or 'default'");
-      process.exit(1);
-    }
+  if (command.action === "volume") {
     await withConfigLock(() => {
       const config = loadRawUserConfigStrict();
-      config.volume = parsed;
+      config.volume = command.value;
       saveUserConfig(config);
     });
-    console.log(`Playback volume set to ${parsed}%.`);
+    if (command.value === null) {
+      console.log("Playback volume reset to default.");
+    } else {
+      console.log(`Playback volume set to ${command.value}%.`);
+    }
     return;
   }
 
-  if (args.includes("--stop")) {
+  if (command.action === "stop") {
     const probe = probeRunningTray();
     if (probe.status === "not_running") {
       console.log("Local Voice MCP tray is not currently running.");
@@ -718,7 +1146,8 @@ async function main(): Promise<void> {
     return;
   }
 
-  const force = args.includes("--force");
+  // action === "launch"
+  const { background, force } = command;
   const initialProbe = probeRunningTray();
   if (initialProbe.status === "unknown") {
     console.error(
@@ -747,8 +1176,6 @@ async function main(): Promise<void> {
   if (!fs.existsSync(scriptPath)) {
     throw new Error(`Tray script not found at: ${scriptPath}`);
   }
-
-  const background = args.includes("-d") || args.includes("--background");
 
   if (background) {
     const readyDir = fs.mkdtempSync(
@@ -804,7 +1231,7 @@ async function main(): Promise<void> {
         try {
           child.kill("SIGKILL");
         } catch {
-          // Ignore if already exited
+          // Ignore
         }
       }
     };
@@ -866,7 +1293,6 @@ async function main(): Promise<void> {
         };
 
         const onExit = (code: number | null, sig: NodeJS.Signals | null) => {
-          // Check whether tray_app.py wrote an explicit already_running/ready marker before exiting
           checkReadyMarker();
           if (settled) {
             return;

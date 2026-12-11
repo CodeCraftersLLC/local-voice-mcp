@@ -1,25 +1,22 @@
 // Jest setup file
-import fs from 'fs';
-import path from 'path';
-import os from 'os';
+import fs from "fs";
+import path from "path";
+import os from "os";
 
-// Create test temp directory
-const TEST_TEMP_DIR = path.join(os.tmpdir(), 'local-voice-mcp-test');
+// Create an isolated per-suite temp directory so parallel workers or pre-existing
+// directories are never clobbered or deleted by teardown.
+const TEST_TEMP_DIR = fs.mkdtempSync(
+  path.join(os.tmpdir(), "local-voice-mcp-test-")
+);
 
 // Isolate unit tests from the host machine's ~/.local-voice-mcp/config.json
 process.env.LOCAL_VOICE_MCP_CONFIG = path.join(
   TEST_TEMP_DIR,
-  'nonexistent-config.json'
+  "nonexistent-config.json"
 );
 
-beforeAll(() => {
-  if (!fs.existsSync(TEST_TEMP_DIR)) {
-    fs.mkdirSync(TEST_TEMP_DIR, { recursive: true });
-  }
-});
-
 afterAll(() => {
-  // Clean up test temp directory
+  // Clean up only the directory created for this suite invocation
   if (fs.existsSync(TEST_TEMP_DIR)) {
     fs.rmSync(TEST_TEMP_DIR, { recursive: true, force: true });
   }

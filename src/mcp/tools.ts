@@ -1,20 +1,116 @@
 import { z } from "zod";
-import { TTSService } from "../core/tts-service.factory";
+import { ChildProcess } from "child_process";
 import fs from "fs";
 import path from "path";
-import os from "os";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { TTSService } from "../core/tts-service.factory";
 import { logger } from "../utils/logger";
 import {
   getQuietModeStatus,
   getUserConfigPath,
   loadUserConfig,
 } from "../utils/user-config";
+import {
+  ensureAudioRootDir,
+  isOwnedAudioFile,
+  registerOwnedAudioFile,
+  untrackOwnedAudioFile,
+  validateContainedAudioPath,
+} from "../utils/audio-root";
+import { SynthesisBusyError } from "../utils/synthesis-queue";
+import { terminateChildProcess } from "../utils/child-process-runner";
 
-const TEMP_AUDIO_DIR = path.join(os.tmpdir(), "local-voice-mcp");
+/**
+ * Constant PowerShell WPF playback script (NO string interpolation).
+ * File path and volume are supplied strictly as environment variables
+ * (`LOCAL_VOICE_PLAY_FILE` and `LOCAL_VOICE_PLAY_VOLUME`), preventing any
+ * command injection or quoting breakage (including typographic quotes).
+ * Uses a WPF DispatcherFrame to wait for MediaOpened -> MediaEnded/MediaFailed.
+ */
+export const WINDOWS_POWERSHELL_PLAY_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  "Add-Type -AssemblyName PresentationCore, WindowsBase",
+  "$filePath = $env:LOCAL_VOICE_PLAY_FILE",
+  "$vol = [double]$env:LOCAL_VOICE_PLAY_VOLUME",
+  "if (-not $filePath) { [Console]::Error.WriteLine('Missing LOCAL_VOICE_PLAY_FILE'); exit 1 }",
+  "$player = New-Object System.Windows.Media.MediaPlayer",
+  "$player.Volume = $vol",
+  "$frame = New-Object System.Windows.Threading.DispatcherFrame",
+  "$script:failed = $false",
+  "$script:errMsg = ''",
+  "$player.add_MediaOpened({ $player.Play() })",
+  "$player.add_MediaEnded({ $frame.Continue = $false })",
+  "$player.add_MediaFailed({ param($s, $e); $script:failed = $true; if ($e -and $e.ErrorException) { $script:errMsg = $e.ErrorException.Message }; $frame.Continue = $false })",
+  "$player.Open([System.Uri]::new($filePath))",
+  "[System.Windows.Threading.Dispatcher]::PushFrame($frame)",
+  "$player.Close()",
+  "if ($script:failed) { if ($script:errMsg) { [Console]::Error.WriteLine($script:errMsg) } else { [Console]::Error.WriteLine('Media playback failed') }; exit 1 }",
+].join("; ");
 
-// Create temp directory if it doesn't exist
-if (!fs.existsSync(TEMP_AUDIO_DIR)) {
-  fs.mkdirSync(TEMP_AUDIO_DIR, { recursive: true });
+const MIN_PLAYBACK_TIMEOUT_MS = 60_000;
+const PLAYBACK_DURATION_BUFFER_MS = 30_000;
+const DEFAULT_MAX_PLAYBACK_TIMEOUT_MS = 1_800_000; // 30 minutes
+
+/**
+ * Estimate a safe playback timeout in milliseconds based on audio file metadata
+ * so healthy clips longer than 30 seconds are never cut off prematurely.
+ */
+export function estimatePlaybackTimeoutMs(filePath: string): number {
+  const maxEnv = parseInt(process.env.PLAYBACK_MAX_TIMEOUT_MS || "", 10);
+  const maxTimeoutMs =
+    Number.isInteger(maxEnv) && maxEnv >= MIN_PLAYBACK_TIMEOUT_MS
+      ? maxEnv
+      : DEFAULT_MAX_PLAYBACK_TIMEOUT_MS;
+
+  try {
+    const stat = fs.statSync(filePath);
+    const fileSize = typeof stat?.size === "number" ? stat.size : 0;
+    if (fileSize <= 0) {
+      return MIN_PLAYBACK_TIMEOUT_MS;
+    }
+
+    const ext = path.extname(filePath).toLowerCase();
+    let estimatedDurationMs = 0;
+
+    if (ext === ".wav" && typeof fs.openSync === "function" && typeof fs.readSync === "function") {
+      try {
+        const fd = fs.openSync(filePath, "r");
+        try {
+          const header = Buffer.alloc(44);
+          const bytesRead = fs.readSync(fd, header, 0, 44, 0);
+          if (
+            bytesRead >= 32 &&
+            header.toString("ascii", 0, 4) === "RIFF" &&
+            header.toString("ascii", 8, 12) === "WAVE"
+          ) {
+            const byteRate = header.readUInt32LE(28);
+            if (byteRate > 0) {
+              const dataBytes = Math.max(0, fileSize - 44);
+              estimatedDurationMs = Math.ceil((dataBytes / byteRate) * 1000);
+            }
+          }
+        } finally {
+          if (typeof fs.closeSync === "function") {
+            fs.closeSync(fd);
+          }
+        }
+      } catch {
+        // Fall through to conservative size-based estimate
+      }
+    }
+
+    if (estimatedDurationMs <= 0) {
+      // Conservative estimate assuming ~64 kbps (8,000 bytes/sec)
+      estimatedDurationMs = Math.ceil((fileSize / 8000) * 1000);
+    }
+
+    return Math.min(
+      maxTimeoutMs,
+      Math.max(MIN_PLAYBACK_TIMEOUT_MS, estimatedDurationMs + PLAYBACK_DURATION_BUFFER_MS)
+    );
+  } catch {
+    return MIN_PLAYBACK_TIMEOUT_MS;
+  }
 }
 
 /**
@@ -51,9 +147,10 @@ function createErrorResponse(
  */
 export class TTSTools {
   private ttsService: TTSService;
+  private activePlayers: Set<ChildProcess> = new Set();
 
-  constructor() {
-    this.ttsService = new TTSService();
+  constructor(ttsService?: TTSService) {
+    this.ttsService = ttsService || new TTSService();
   }
 
   /**
@@ -61,6 +158,28 @@ export class TTSTools {
    */
   async ensureReady(): Promise<void> {
     await this.ttsService.ensureReady();
+  }
+
+  /**
+   * Trigger background initialization so MCP stdio handshake is never blocked
+   * by cold downloads (e.g. Kokoro ONNX models).
+   */
+  startBackgroundInitialization(): void {
+    if (typeof (this.ttsService as any).startBackgroundInitialization === "function") {
+      this.ttsService.startBackgroundInitialization();
+    }
+  }
+
+  /**
+   * Shutdown active synthesis workers and playback processes.
+   */
+  async shutdown(): Promise<void> {
+    const players = Array.from(this.activePlayers);
+    await Promise.all(players.map((p) => terminateChildProcess(p)));
+    this.activePlayers.clear();
+    if (typeof (this.ttsService as any).shutdown === "function") {
+      await this.ttsService.shutdown();
+    }
   }
 
   /**
@@ -75,7 +194,10 @@ export class TTSTools {
     voice?: string;
     model_path?: string;
     voices_path?: string;
-  }) {
+  }): Promise<{
+    content: Array<{ type: "text"; text: string }>;
+    isError?: boolean;
+  }> {
     const {
       text,
       referenceAudio: rawReferenceAudioPath,
@@ -86,7 +208,6 @@ export class TTSTools {
       voices_path,
     } = params;
 
-    // Validate text (existing logic is fine)
     if (!text || typeof text !== "string" || text.trim().length === 0) {
       return createErrorResponse(
         "Invalid input",
@@ -94,7 +215,22 @@ export class TTSTools {
       );
     }
 
-    const isKokoro = this.ttsService.getEngineType() === "kokoro";
+    if (text.includes("\0")) {
+      return createErrorResponse(
+        "Invalid input",
+        "Text parameter cannot contain NUL bytes"
+      );
+    }
+
+    if (model_path !== undefined || voices_path !== undefined) {
+      return createErrorResponse(
+        "Invalid input",
+        "Per-request model_path and voices_path are not permitted; configure KOKORO_MODEL_PATH and KOKORO_VOICES_PATH on the server instead."
+      );
+    }
+
+    const engineType = this.ttsService.getEngineType();
+    const isKokoro = engineType === "kokoro";
     const maxCharsEnvName = isKokoro
       ? "KOKORO_MAX_CHARACTERS"
       : "CHATTERBOX_MAX_CHARACTERS";
@@ -104,54 +240,46 @@ export class TTSTools {
       10
     );
     if (isNaN(maxCharacters) || maxCharacters <= 0) {
-      // Added robustness for maxCharacters
       logger.warn(
         `Invalid ${maxCharsEnvName}, defaulting to ${defaultMaxChars}.`
       );
       maxCharacters = defaultMaxChars;
     }
-    if (text && text.length > maxCharacters) {
+    if (text.length > maxCharacters) {
       return createErrorResponse(
         "Text too long",
         `Text exceeds maximum character limit of ${maxCharacters} characters.`,
         {
           maxCharacters,
           currentLength: text.length,
-          sanitizedInput:
-            typeof text === "string"
-              ? text.replace(/[\r\n\t]/g, " ").substring(0, 100)
-              : "",
         }
       );
     }
 
-    let resolvedReferenceAudioPath: string | undefined;
-    if (rawReferenceAudioPath) {
-      // Reference audio validation is handled by the engine itself
-      resolvedReferenceAudioPath = rawReferenceAudioPath;
+    const synthOptions: Record<string, unknown> = {};
+    if (rawReferenceAudioPath !== undefined) {
+      synthOptions.referenceAudio = rawReferenceAudioPath;
+    }
+    if (speed !== undefined) {
+      synthOptions.speed = speed;
+    }
+    if (language !== undefined) {
+      synthOptions.language = language;
+    }
+    if (voice !== undefined) {
+      synthOptions.voice = voice;
     }
 
     try {
-      const audioPath = await this.ttsService.synthesize(text, {
-        referenceAudio: resolvedReferenceAudioPath,
-        speed,
-        language,
-        voice,
-        model_path,
-        voices_path,
-      });
+      ensureAudioRootDir(engineType);
+      const audioPath = await this.ttsService.synthesize(text, synthOptions);
 
-      // Validate audio path is within TEMP_AUDIO_DIR (security check for output)
-      const resolvedOutputPath = path.resolve(audioPath);
-      const normalizedTempDir = path.normalize(TEMP_AUDIO_DIR) + path.sep;
-      if (!resolvedOutputPath.startsWith(normalizedTempDir)) {
-        logger.error(
-          `Generated audio path "${resolvedOutputPath}" is outside the allowed temporary directory "${normalizedTempDir}". This is a critical security concern.`
-        );
-        throw new Error(
-          "Invalid audio path generated by synthesis service: Path is outside the allowed temporary directory."
-        );
-      }
+      // Canonical containment check against the configured private audio root
+      const { canonicalPath } = validateContainedAudioPath(
+        audioPath,
+        engineType
+      );
+      registerOwnedAudioFile(canonicalPath);
 
       return {
         content: [
@@ -164,15 +292,13 @@ export class TTSTools {
                 audioFile: audioPath,
                 textLength: text.length,
                 audioFormat: "wav",
-                engine: this.ttsService.getEngineType(),
+                engine: engineType,
                 engineName: this.ttsService.getEngineName(),
                 options: Object.fromEntries(
                   Object.entries({
                     speed,
                     language,
                     voice,
-                    model_path,
-                    voices_path,
                   }).filter(([_, v]) => v !== undefined)
                 ),
                 generatedAt: new Date().toISOString(),
@@ -184,6 +310,12 @@ export class TTSTools {
         ],
       };
     } catch (error) {
+      if (error instanceof SynthesisBusyError) {
+        return createErrorResponse("Service Busy", error.message, {
+          code: error.code,
+          retryable: true,
+        });
+      }
       logger.error("TTS synthesis error:", error);
       return createErrorResponse(
         "TTS synthesis failed",
@@ -193,15 +325,105 @@ export class TTSTools {
   }
 
   /**
-   * Get TTS service status
+   * Get TTS service status promptly without blocking on cold Kokoro downloads.
    */
-  async getStatus() {
+  async getStatus(): Promise<{
+    content: Array<{ type: "text"; text: string }>;
+    isError?: boolean;
+  }> {
+    const engineType = this.ttsService.getEngineType();
     try {
+      let status = await this.ttsService.getStatus();
+
+      if (!status.ready && status.initializing) {
+        const userConfig = loadUserConfig();
+        const quietStatus = getQuietModeStatus(userConfig);
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: JSON.stringify(
+                {
+                  success: true,
+                  status: "initializing",
+                  message:
+                    "TTS service is currently initializing (downloading models or checking dependencies)",
+                  timestamp: new Date().toISOString(),
+                  engine: engineType,
+                  service: {
+                    name: status.engineName,
+                    version: status.version,
+                    capabilities: status.capabilities,
+                    ready: false,
+                    initializing: true,
+                  },
+                  playback: {
+                    quietMode: quietStatus.active,
+                    ...(quietStatus.reason && { quietReason: quietStatus.reason }),
+                    ...(quietStatus.quietUntil && {
+                      quietUntil: quietStatus.quietUntil,
+                    }),
+                    configuredVolume: userConfig.volume ?? null,
+                    configFile: getUserConfigPath(),
+                  },
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+
+      if (!status.ready && engineType === "kokoro") {
+        if (status.error) {
+          throw new Error(status.error);
+        }
+        this.startBackgroundInitialization();
+        const userConfig = loadUserConfig();
+        const quietStatus = getQuietModeStatus(userConfig);
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: JSON.stringify(
+                {
+                  success: true,
+                  status: "initializing",
+                  message: "Kokoro TTS initialization started in background",
+                  timestamp: new Date().toISOString(),
+                  engine: engineType,
+                  service: {
+                    name: status.engineName,
+                    version: status.version,
+                    capabilities: status.capabilities,
+                    ready: false,
+                    initializing: true,
+                  },
+                  playback: {
+                    quietMode: quietStatus.active,
+                    ...(quietStatus.reason && { quietReason: quietStatus.reason }),
+                    ...(quietStatus.quietUntil && {
+                      quietUntil: quietStatus.quietUntil,
+                    }),
+                    configuredVolume: userConfig.volume ?? null,
+                    configFile: getUserConfigPath(),
+                  },
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+
+      // Probe readiness (fast for Chatterbox, cached when already ready)
       await this.ttsService.ensureReady();
-      const status = await this.ttsService.getStatus();
+      status = await this.ttsService.getStatus();
       const userConfig = loadUserConfig();
       const quietStatus = getQuietModeStatus(userConfig);
-      
+
       return {
         content: [
           {
@@ -209,10 +431,12 @@ export class TTSTools {
             text: JSON.stringify(
               {
                 success: true,
-                status: "operational",
-                message: "TTS service is ready and operational",
+                status: status.ready ? "operational" : "error",
+                message: status.ready
+                  ? "TTS service is ready and operational"
+                  : status.error || "TTS service is not ready",
                 timestamp: new Date().toISOString(),
-                engine: this.ttsService.getEngineType(),
+                engine: engineType,
                 service: {
                   name: status.engineName,
                   version: status.version,
@@ -222,7 +446,9 @@ export class TTSTools {
                 playback: {
                   quietMode: quietStatus.active,
                   ...(quietStatus.reason && { quietReason: quietStatus.reason }),
-                  ...(quietStatus.quietUntil && { quietUntil: quietStatus.quietUntil }),
+                  ...(quietStatus.quietUntil && {
+                    quietUntil: quietStatus.quietUntil,
+                  }),
                   configuredVolume: userConfig.volume ?? null,
                   configFile: getUserConfigPath(),
                 },
@@ -232,6 +458,7 @@ export class TTSTools {
             ),
           },
         ],
+        ...(status.ready ? {} : { isError: true }),
       };
     } catch (error) {
       return {
@@ -245,7 +472,7 @@ export class TTSTools {
                 message: "TTS service is not ready",
                 error: error instanceof Error ? error.message : "Unknown error",
                 timestamp: new Date().toISOString(),
-                engine: this.ttsService.getEngineType(),
+                engine: engineType,
               },
               null,
               2
@@ -258,39 +485,22 @@ export class TTSTools {
   }
 
   /**
-   * Safely delete an audio file if requested
-   * @param filePath - The resolved file path to delete
-   * @param deleteAfterPlay - Whether deletion was requested
-   * @param originalFileName - The original filename for logging
-   * @returns Object with deletion status and message
+   * Safely delete an audio file if requested.
+   * Only deletes regular, non-symlink files canonically contained inside the
+   * owned audio root AND owned by this service process.
    */
   private deleteAudioFileIfRequested(
     filePath: string,
     deleteAfterPlay: boolean,
     originalFileName: string
   ): { deleted: boolean; deleteMessage?: string } {
-    if (!deleteAfterPlay) {
+    if (deleteAfterPlay !== true) {
       return { deleted: false };
     }
 
     try {
-      // Security check: Ensure file is still in temp directory
-      const normalizedTempDir = path.normalize(TEMP_AUDIO_DIR);
-      if (
-        !filePath.startsWith(normalizedTempDir + path.sep) &&
-        filePath !== normalizedTempDir
-      ) {
-        logger.warn(
-          `Deletion skipped: File "${filePath}" is outside temp directory`
-        );
-        return {
-          deleted: false,
-          deleteMessage: "Deletion skipped: File outside temp directory",
-        };
-      }
-
-      // Check if file exists before attempting deletion
       if (!fs.existsSync(filePath)) {
+        untrackOwnedAudioFile(filePath);
         logger.info(`File "${originalFileName}" already deleted or not found`);
         return {
           deleted: false,
@@ -298,8 +508,33 @@ export class TTSTools {
         };
       }
 
-      // Attempt deletion
-      fs.unlinkSync(filePath);
+      const engineType = this.ttsService.getEngineType();
+      let canonicalPath: string;
+      try {
+        ({ canonicalPath } = validateContainedAudioPath(filePath, engineType));
+      } catch {
+        logger.warn(
+          `Deletion skipped: File "${filePath}" failed canonical containment check`
+        );
+        return {
+          deleted: false,
+          deleteMessage: "Deletion skipped: File outside temp directory",
+        };
+      }
+
+      if (!isOwnedAudioFile(canonicalPath)) {
+        logger.warn(
+          `Deletion skipped: File "${originalFileName}" is not owned by this service`
+        );
+        return {
+          deleted: false,
+          deleteMessage:
+            "Deletion skipped: File is not owned by this service",
+        };
+      }
+
+      fs.unlinkSync(canonicalPath);
+      untrackOwnedAudioFile(canonicalPath);
       logger.info(`Successfully deleted audio file: ${originalFileName}`);
       return {
         deleted: true,
@@ -323,7 +558,7 @@ export class TTSTools {
    */
   private async checkMacOSMuteState(): Promise<boolean | null> {
     if (process.platform !== "darwin") {
-      return null; // Not macOS, mute check not applicable
+      return null;
     }
 
     try {
@@ -387,6 +622,22 @@ export class TTSTools {
     }
   }
 
+  private async probeExecutable(
+    command: string,
+    probeArgs: string[]
+  ): Promise<boolean> {
+    const { spawn } = require("child_process");
+    return new Promise((resolve) => {
+      try {
+        const proc = spawn(command, probeArgs, { stdio: "ignore" });
+        proc.on("close", (code: number | null) => resolve(code === 0));
+        proc.on("error", () => resolve(false));
+      } catch {
+        resolve(false);
+      }
+    });
+  }
+
   /**
    * Play an audio file using the system's default audio player
    */
@@ -401,13 +652,35 @@ export class TTSTools {
     }>;
     isError?: boolean;
   }> {
+    if (!params || typeof params !== "object" || Array.isArray(params)) {
+      return createErrorResponse(
+        "Invalid input",
+        "Arguments must be a JSON object"
+      );
+    }
+
     const {
       audioFile: rawAudioFile,
       volume: rawVolume,
-      deleteAfterPlay = true, // Default to true to clean up temp files after playback
-    } = params; // Rename to distinguish from resolved path
+      deleteAfterPlay: rawDeleteAfterPlay,
+    } = params;
 
-    if (!rawAudioFile || rawAudioFile.trim().length === 0) {
+    if (
+      rawDeleteAfterPlay !== undefined &&
+      typeof rawDeleteAfterPlay !== "boolean"
+    ) {
+      return createErrorResponse(
+        "Invalid input",
+        `deleteAfterPlay must be a boolean. Provided type: ${typeof rawDeleteAfterPlay}`
+      );
+    }
+    const deleteAfterPlay = rawDeleteAfterPlay ?? true;
+
+    if (
+      !rawAudioFile ||
+      typeof rawAudioFile !== "string" ||
+      rawAudioFile.trim().length === 0
+    ) {
       return createErrorResponse(
         "Invalid input",
         "Audio file path is required and cannot be empty"
@@ -416,11 +689,9 @@ export class TTSTools {
 
     const userConfig = loadUserConfig();
 
-    // Validate and resolve volume parameter
-    // Priority: explicit tool arg > user config (~/.local-voice-mcp/config.json) > env var > default (50)
+    // Priority: explicit tool arg > user config > env var > default (50)
     let volume: number;
     if (rawVolume !== undefined) {
-      // Validate volume parameter
       if (
         typeof rawVolume !== "number" ||
         !Number.isInteger(rawVolume) ||
@@ -441,7 +712,6 @@ export class TTSTools {
     ) {
       volume = userConfig.volume;
     } else {
-      // Use environment variable or default
       const envVolume = process.env.CHATTERBOX_PLAYBACK_VOLUME;
       if (envVolume) {
         const parsedVolume = parseInt(envVolume, 10);
@@ -454,65 +724,12 @@ export class TTSTools {
           volume = parsedVolume;
         }
       } else {
-        volume = 50; // Default volume
+        volume = 50;
       }
     }
 
-    let resolvedPathToPlay: string;
-    try {
-      // 1. Resolve the path
-      resolvedPathToPlay = path.resolve(rawAudioFile);
-    } catch (e) {
-      return createErrorResponse(
-        "Invalid Path",
-        `Audio file path could not be resolved. Original: "${rawAudioFile}"`
-      );
-    }
-
-    // 2. SECURITY CHECK: Ensure the file to be played is within TEMP_AUDIO_DIR
-    // This is a crucial security boundary for the `playAudio` function.
-    const normalizedTempDir = path.normalize(TEMP_AUDIO_DIR);
-    if (
-      !resolvedPathToPlay.startsWith(normalizedTempDir + path.sep) &&
-      resolvedPathToPlay !== normalizedTempDir
-    ) {
-      // Check if it's exactly the temp dir, or starts with temp dir + separator
-      return createErrorResponse(
-        "Access Denied",
-        "Audio file must be in the application's temporary directory for playback.",
-        {
-          allowedDirectory: TEMP_AUDIO_DIR,
-          requestedFile: rawAudioFile,
-          resolvedFile: resolvedPathToPlay,
-        }
-      );
-    }
-
-    // 3. Check existence and type (it should have been created by synthesizeText or similar)
-    if (!fs.existsSync(resolvedPathToPlay)) {
-      return createErrorResponse(
-        "File Not Found",
-        `Audio file does not exist: "${rawAudioFile}" (resolved to "${resolvedPathToPlay}")`
-      );
-    }
-    try {
-      if (!fs.statSync(resolvedPathToPlay).isFile()) {
-        return createErrorResponse(
-          "Not a File",
-          `Audio path is not a file: "${rawAudioFile}" (resolved to "${resolvedPathToPlay}")`
-        );
-      }
-    } catch (e) {
-      return createErrorResponse(
-        "File Access Error",
-        `Cannot access audio file: "${rawAudioFile}". Error: ${
-          e instanceof Error ? e.message : String(e)
-        }`
-      );
-    }
-
-    // 4. Validate file extension
-    const ext = path.extname(resolvedPathToPlay).toLowerCase();
+    // Validate extension before filesystem checks
+    const ext = path.extname(rawAudioFile).toLowerCase();
     if (![".wav", ".mp3"].includes(ext)) {
       return createErrorResponse(
         "Unsupported Format",
@@ -520,7 +737,33 @@ export class TTSTools {
       );
     }
 
-    // 5. Check manual Quiet Mode / temporary snooze and macOS mute state before playback
+    // Canonical containment check (rejects symlinks & escapes outside private owned audio root)
+    const engineType = this.ttsService.getEngineType();
+    let canonicalPathToPlay: string;
+    let allowedRootDir: string;
+    try {
+      const validated = validateContainedAudioPath(rawAudioFile, engineType);
+      canonicalPathToPlay = validated.canonicalPath;
+      allowedRootDir = validated.rootDir;
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      if (message.includes("not found")) {
+        return createErrorResponse("File Not Found", message);
+      }
+      if (message.includes("not a regular file")) {
+        return createErrorResponse("Not a File", message);
+      }
+      return createErrorResponse(
+        "Access Denied",
+        "Audio file must be a regular file inside the application's temporary directory for playback.",
+        {
+          reason: message,
+          requestedFile: rawAudioFile,
+        }
+      );
+    }
+
+    // Check Quiet Mode / temporary snooze and macOS mute state before playback
     const quietStatus = getQuietModeStatus(userConfig);
     const isMuted = quietStatus.active
       ? false
@@ -534,7 +777,7 @@ export class TTSTools {
         `Skipping audio playback: ${skipReason}. File: ${rawAudioFile}`
       );
       const deletionResult = this.deleteAudioFileIfRequested(
-        resolvedPathToPlay,
+        canonicalPathToPlay,
         deleteAfterPlay,
         rawAudioFile
       );
@@ -548,7 +791,7 @@ export class TTSTools {
                 skipped: true,
                 message: `Audio playback skipped: ${skipReason}`,
                 audioFile: rawAudioFile,
-                volume: volume,
+                volume,
                 platform: process.platform,
                 muted: isMuted === true,
                 quietMode: quietStatus.active,
@@ -569,148 +812,221 @@ export class TTSTools {
       };
     }
 
+    // Effective volume 0: complete silently without spawning any audio player
+    // (guarantees Linux aplay/mpg123 never produce audible sound at volume 0).
+    if (volume === 0) {
+      logger.info(`Effective volume is 0; skipping audible playback for ${rawAudioFile}`);
+      const deletionResult = this.deleteAudioFileIfRequested(
+        canonicalPathToPlay,
+        deleteAfterPlay,
+        rawAudioFile
+      );
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(
+              {
+                success: true,
+                silent: true,
+                message: `Audio playback completed silently (volume 0): ${rawAudioFile}`,
+                audioFile: rawAudioFile,
+                volume: 0,
+                volumeApplied: true,
+                platform: process.platform,
+                timestamp: new Date().toISOString(),
+                fileDeleted: deletionResult.deleted,
+                ...(deletionResult.deleteMessage && {
+                  deleteMessage: deletionResult.deleteMessage,
+                }),
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+
     try {
-      // Play the audio file using system command
-      // IMPORTANT: Command Injection Mitigation for `spawn`
-      // By passing arguments as an array to `spawn`, you avoid direct shell interpretation
-      // of the arguments, which is the primary defense against command injection.
-      // The `resolvedPathToPlay` has been validated to be within TEMP_AUDIO_DIR.
       const { spawn } = require("child_process");
       let command: string;
       let args: string[];
+      let spawnEnv: NodeJS.ProcessEnv | undefined;
+      let volumeApplied = true;
 
-      const fileArg = resolvedPathToPlay; // Use the fully resolved, validated path
+      const fileArg = canonicalPathToPlay;
+      const hasFFPlay = await this.probeExecutable("ffplay", ["-version"]);
 
-      // Try ffplay first for cross-platform consistency and volume control
-      // ffplay is part of ffmpeg and widely available
-      const tryFFPlay = async (): Promise<{
-        command: string;
-        args: string[];
-      } | null> => {
-        return new Promise((resolve) => {
-          const testProcess = spawn("ffplay", ["-version"], {
-            stdio: "ignore",
-          });
-          testProcess.on("close", (code: number | null) => {
-            if (code === 0) {
-              // ffplay is available, use it with volume control
-              resolve({
-                command: "ffplay",
-                args: [
-                  "-volume",
-                  volume.toString(),
-                  "-nodisp",
-                  "-autoexit",
-                  fileArg,
-                ],
-              });
-            } else {
-              resolve(null);
-            }
-          });
-          testProcess.on("error", () => {
-            resolve(null);
-          });
-        });
-      };
-
-      // Try ffplay first
-      const ffplayResult = await tryFFPlay();
-      if (ffplayResult) {
-        command = ffplayResult.command;
-        args = ffplayResult.args;
+      if (hasFFPlay) {
+        command = "ffplay";
+        args = [
+          "-volume",
+          volume.toString(),
+          "-nodisp",
+          "-autoexit",
+          fileArg,
+        ];
+      } else if (process.platform === "darwin") {
+        command = "afplay";
+        const volumeFloat = volume / 100;
+        args = ["-v", volumeFloat.toString(), fileArg];
+      } else if (process.platform === "win32") {
+        command = "powershell";
+        const volumeFloat = volume / 100;
+        args = [
+          "-NoProfile",
+          "-NonInteractive",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-Command",
+          WINDOWS_POWERSHELL_PLAY_SCRIPT,
+        ];
+        spawnEnv = {
+          ...process.env,
+          LOCAL_VOICE_PLAY_FILE: fileArg,
+          LOCAL_VOICE_PLAY_VOLUME: volumeFloat.toString(),
+        };
       } else {
-        // Fallback to platform-specific commands with volume support where possible
-        if (process.platform === "darwin") {
-          command = "afplay";
-          // afplay volume: -v flag, range 0.0 to 1.0+
-          const volumeFloat = volume / 100;
-          args = ["-v", volumeFloat.toString(), fileArg];
-        } else if (process.platform === "win32") {
-          command = "powershell";
-          // For PowerShell, ensure paths with spaces are handled and add volume control
-          const volumeFloat = volume / 100;
-          const psScript = `
-            Add-Type -AssemblyName PresentationCore;
-            $player = New-Object System.Windows.Media.MediaPlayer;
-            $player.Volume = ${volumeFloat};
-            $player.Open([System.Uri]::new('${fileArg.replace(/'/g, "''")}'));
-            $player.Play();
-            while ($player.Source -ne $null -and $player.Position -lt $player.NaturalDuration) { Start-Sleep -Milliseconds 200 };
-          `;
-          args = [
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            psScript,
-          ];
+        // Linux fallback
+        if (ext === ".mp3") {
+          command = "mpg123";
+          // Use hardware-independent software sample scaling (-f, 32768 = 100%)
+          const scaleFactor = Math.max(1, Math.round((volume / 100) * 32768));
+          args = ["-q", "-f", String(scaleFactor), fileArg];
         } else {
-          // Linux fallback - limited volume control
-          if (ext === ".mp3") {
-            command = "mpg123";
-            // mpg123 uses --gain for volume in dB. Convert percentage to rough dB.
-            // 50% = 0dB, 100% = +6dB, 0% = -20dB (approximate)
-            const gainDb = volume === 0 ? -20 : (volume - 50) * 0.12;
-            args = ["-q", "--gain", gainDb.toFixed(1), fileArg];
+          // Prefer volume-capable PulseAudio / PipeWire players before falling back to aplay
+          if (await this.probeExecutable("paplay", ["--version"])) {
+            command = "paplay";
+            const paVolume = Math.round((volume / 100) * 65536);
+            args = [`--volume=${paVolume}`, fileArg];
+          } else if (await this.probeExecutable("pw-play", ["--version"])) {
+            command = "pw-play";
+            const pwVolume = (volume / 100).toFixed(2);
+            args = [`--volume=${pwVolume}`, fileArg];
           } else {
-            // .wav - aplay doesn't have volume control, use as-is
             command = "aplay";
             args = ["-q", fileArg];
-            logger.warn(
-              `Volume control not available for aplay. Playing at system volume. Requested volume: ${volume}%`
-            );
+            volumeApplied = volume === 100;
+            if (!volumeApplied) {
+              logger.warn(
+                `Volume control not available for aplay. Playing at system volume. Requested volume: ${volume}%`
+              );
+            }
           }
         }
       }
 
+      const playbackTimeoutMs = estimatePlaybackTimeoutMs(canonicalPathToPlay);
+
       return new Promise((resolve) => {
-        const PLAYBACK_TIMEOUT = 30000; // 30 seconds
-        let timeoutId: NodeJS.Timeout;
+        let settled = false;
+        let timedOut = false;
+        let postKillFallbackTimer: NodeJS.Timeout | undefined;
 
-        logger.info(`Executing playback: ${command} ${args.join(" ")}`);
-        const player = spawn(command, args);
+        logger.info(
+          `Executing playback: ${command} (timeoutMs=${playbackTimeoutMs}, root=${allowedRootDir})`
+        );
+        const player: ChildProcess = spawnEnv
+          ? spawn(command, args, { env: spawnEnv })
+          : spawn(command, args);
+        this.activePlayers.add(player);
 
-        timeoutId = setTimeout(() => {
-          player.kill("SIGTERM");
-          const deletionResult = this.deleteAudioFileIfRequested(
-            resolvedPathToPlay,
-            deleteAfterPlay,
-            rawAudioFile
-          );
-          resolve(
-            createErrorResponse(
-              "Playback Timeout",
-              `Audio playback timed out after ${
-                PLAYBACK_TIMEOUT / 1000
-              } seconds`,
-              deletionResult.deleted
-                ? {
-                    fileDeleted: true,
-                    deleteMessage: deletionResult.deleteMessage,
-                  }
-                : undefined
-            )
-          );
-        }, PLAYBACK_TIMEOUT);
+        const settleOnce = (result: {
+          content: Array<{ type: "text"; text: string }>;
+          isError?: boolean;
+        }) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(timeoutId);
+          if (postKillFallbackTimer) {
+            clearTimeout(postKillFallbackTimer);
+          }
+          this.activePlayers.delete(player);
+          resolve(result);
+        };
+
+        const timeoutId = setTimeout(() => {
+          if (settled) {
+            return;
+          }
+          timedOut = true;
+          try {
+            player.kill("SIGTERM");
+          } catch {
+            // Ignore
+          }
+          // Wait briefly for player close before deleting the file and resolving
+          postKillFallbackTimer = setTimeout(() => {
+            try {
+              player.kill("SIGKILL");
+            } catch {
+              // Ignore
+            }
+            const deletionResult = this.deleteAudioFileIfRequested(
+              canonicalPathToPlay,
+              deleteAfterPlay,
+              rawAudioFile
+            );
+            settleOnce(
+              createErrorResponse(
+                "Playback Timeout",
+                `Audio playback timed out after ${Math.round(
+                  playbackTimeoutMs / 1000
+                )} seconds`,
+                deletionResult.deleted
+                  ? {
+                      fileDeleted: true,
+                      deleteMessage: deletionResult.deleteMessage,
+                    }
+                  : undefined
+              )
+            );
+          }, 2000);
+          if (typeof postKillFallbackTimer.unref === "function") {
+            postKillFallbackTimer.unref();
+          }
+        }, playbackTimeoutMs);
 
         let stderrOutput = "";
         if (player.stderr) {
-          player.stderr.on("data", (data: any) => {
+          player.stderr.on("data", (data: Buffer | string) => {
             stderrOutput += data.toString();
           });
         }
 
-        player.on("close", (code: number) => {
-          clearTimeout(timeoutId);
-          if (code === 0) {
-            const deletionResult = this.deleteAudioFileIfRequested(
-              resolvedPathToPlay,
-              deleteAfterPlay,
-              rawAudioFile
+        player.on("close", (code: number | null) => {
+          if (settled) {
+            return;
+          }
+          const deletionResult = this.deleteAudioFileIfRequested(
+            canonicalPathToPlay,
+            deleteAfterPlay,
+            rawAudioFile
+          );
+
+          if (timedOut) {
+            settleOnce(
+              createErrorResponse(
+                "Playback Timeout",
+                `Audio playback timed out after ${Math.round(
+                  playbackTimeoutMs / 1000
+                )} seconds`,
+                deletionResult.deleted
+                  ? {
+                      fileDeleted: true,
+                      deleteMessage: deletionResult.deleteMessage,
+                    }
+                  : undefined
+              )
             );
-            resolve({
+            return;
+          }
+
+          if (code === 0) {
+            settleOnce({
               content: [
                 {
                   type: "text" as const,
@@ -719,9 +1035,13 @@ export class TTSTools {
                       success: true,
                       message: `Successfully played audio file: ${rawAudioFile}`,
                       audioFile: rawAudioFile,
-                      volume: volume,
+                      volume,
+                      volumeApplied,
                       platform: process.platform,
-                      command: `${command} ${args.join(" ")}`,
+                      command:
+                        command === "powershell"
+                          ? "powershell (MediaPlayer)"
+                          : `${command} ${args.join(" ")}`,
                       timestamp: new Date().toISOString(),
                       fileDeleted: deletionResult.deleted,
                       ...(deletionResult.deleteMessage && {
@@ -736,16 +1056,9 @@ export class TTSTools {
             });
           } else {
             logger.error(
-              `Playback failed for "${fileArg}". Command: ${command} ${args.join(
-                " "
-              )}. Exit code: ${code}. Stderr: ${stderrOutput}`
+              `Playback failed for "${fileArg}". Command: ${command}. Exit code: ${code}. Stderr: ${stderrOutput}`
             );
-            const deletionResult = this.deleteAudioFileIfRequested(
-              resolvedPathToPlay,
-              deleteAfterPlay,
-              rawAudioFile
-            );
-            resolve(
+            settleOnce(
               createErrorResponse(
                 "Playback Failed",
                 `Audio playback command failed with exit code: ${code}. File: "${rawAudioFile}". Stderr: ${stderrOutput.substring(
@@ -764,16 +1077,18 @@ export class TTSTools {
         });
 
         player.on("error", (err: Error) => {
-          clearTimeout(timeoutId);
+          if (settled) {
+            return;
+          }
           logger.error(
             `Failed to start playback for "${fileArg}". Command: ${command}. Error: ${err.message}`
           );
           const deletionResult = this.deleteAudioFileIfRequested(
-            resolvedPathToPlay,
+            canonicalPathToPlay,
             deleteAfterPlay,
             rawAudioFile
           );
-          resolve(
+          settleOnce(
             createErrorResponse(
               "Command Execution Failed",
               `Failed to start audio player "${command}". Error: ${err.message}. Is the player installed and in PATH?`,
@@ -797,12 +1112,30 @@ export class TTSTools {
   }
 }
 
+// Strict runtime validation schemas executed before any tool side effects
+const SynthesizeTextArgsSchema = z.object({
+  text: z.string().min(1, "Text cannot be empty"),
+  referenceAudio: z.string().optional(),
+  speed: z.number().min(0.5).max(2.0).optional(),
+  language: z.string().min(1).optional(),
+  voice: z.string().min(1).optional(),
+  model_path: z.string().optional(),
+  voices_path: z.string().optional(),
+});
+
+const PlayAudioArgsSchema = z.object({
+  audioFile: z.string().min(1, "Audio file path cannot be empty"),
+  volume: z.number().int().min(0).max(100).optional(),
+  deleteAfterPlay: z.boolean().optional(),
+});
+
+const TTSStatusArgsSchema = z.object({}).passthrough();
+
 /**
- * Execute tool and handle errors
- * @param toolName - Name of the tool to execute
- * @param args - Arguments for the tool
- * @param ttsTools - TTSTools instance
- * @returns Tool execution result
+ * Execute tool and handle errors.
+ * - Validates tool arguments with Zod BEFORE any side effects.
+ * - Throws an SDK `McpError(ErrorCode.InvalidParams)` for unknown tool names so
+ *   the MCP protocol layer returns a standard JSON-RPC protocol error.
  */
 export async function executeToolAndHandleErrors(
   toolName: string,
@@ -810,18 +1143,50 @@ export async function executeToolAndHandleErrors(
   ttsTools: TTSTools
 ): Promise<any> {
   try {
+    const safeArgs = args ?? {};
     switch (toolName) {
-      case "synthesize_text":
-        return await ttsTools.synthesizeText(args);
-      case "play_audio":
-        return await ttsTools.playAudio(args);
-      case "tts_status":
+      case "synthesize_text": {
+        const parsed = SynthesizeTextArgsSchema.safeParse(safeArgs);
+        if (!parsed.success) {
+          const issues = parsed.error.issues
+            .map((i) => `${i.path.join(".") || "arguments"}: ${i.message}`)
+            .join("; ");
+          return createErrorResponse("Invalid Arguments", issues);
+        }
+        return await ttsTools.synthesizeText(parsed.data);
+      }
+      case "play_audio": {
+        const parsed = PlayAudioArgsSchema.safeParse(safeArgs);
+        if (!parsed.success) {
+          const issues = parsed.error.issues
+            .map((i) => `${i.path.join(".") || "arguments"}: ${i.message}`)
+            .join("; ");
+          return createErrorResponse("Invalid Arguments", issues);
+        }
+        return await ttsTools.playAudio(parsed.data);
+      }
+      case "tts_status": {
+        const parsed = TTSStatusArgsSchema.safeParse(safeArgs);
+        if (!parsed.success) {
+          const issues = parsed.error.issues
+            .map((i) => `${i.path.join(".") || "arguments"}: ${i.message}`)
+            .join("; ");
+          return createErrorResponse("Invalid Arguments", issues);
+        }
         return await ttsTools.getStatus();
+      }
       default:
-        throw new Error(`Unknown tool: ${toolName}`);
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `Unknown tool: ${toolName}`
+        );
     }
   } catch (error) {
-    // Return error in the expected format
+    // Allow MCP protocol errors (such as unknown tool) to reach the SDK handler
+    if (error instanceof McpError) {
+      throw error;
+    }
+
     return {
       content: [
         {
@@ -855,11 +1220,6 @@ export interface Tool {
   };
 }
 
-/**
- * Synthesize Text Tool
- * @param {object} args - A JSON object containing the arguments
- * @see {synthesizeTextToolExecutor}
- */
 const synthesizeTextTool: Tool = {
   name: "synthesize_text",
   description:
@@ -872,12 +1232,11 @@ const synthesizeTextTool: Tool = {
         description:
           "The text to convert to speech. Must be non-empty and under the character limit. For Chatterbox Turbo, you can include paralinguistic tags like [laugh], [sigh], [cough] for expressive speech.",
       },
-      // Chatterbox-specific parameters
       referenceAudio: {
         type: "string",
-        description: "Optional path to reference audio file for voice cloning (Chatterbox only).",
+        description:
+          "Optional path to a local reference audio file for voice cloning (Chatterbox only).",
       },
-      // Kokoro-specific parameters
       speed: {
         type: "number",
         description:
@@ -895,26 +1254,11 @@ const synthesizeTextTool: Tool = {
         description:
           "Voice name (e.g., 'af_sarah', 'am_adam', 'bf_emma', 'jf_alpha', default: 'af_sarah', Kokoro only). Can also blend voices using 'voice1:weight,voice2:weight' format.",
       },
-      model_path: {
-        type: "string",
-        description:
-          "Path to Kokoro ONNX model file (default: 'kokoro-v1.0.onnx', Kokoro only).",
-      },
-      voices_path: {
-        type: "string",
-        description:
-          "Path to Kokoro voices bin file (default: 'voices-v1.0.bin', Kokoro only).",
-      },
     },
     required: ["text"],
   },
 };
 
-/**
- * Play Audio Tool
- * @param {object} args - A JSON object containing the arguments
- * @see {playAudioToolExecutor}
- */
 const playAudioTool: Tool = {
   name: "play_audio",
   description:
@@ -944,11 +1288,6 @@ const playAudioTool: Tool = {
   },
 };
 
-/**
- * TTS Status Tool
- * @param {object} args - A JSON object containing the arguments
- * @see {ttsStatusToolExecutor}
- */
 const ttsStatusTool: Tool = {
   name: "tts_status",
   description:
@@ -960,20 +1299,17 @@ const ttsStatusTool: Tool = {
   },
 };
 
-// Export all tools as an array
 export const ALL_TOOLS: Tool[] = [
   synthesizeTextTool,
   playAudioTool,
   ttsStatusTool,
 ];
 
-// Schema definitions for validation (keeping for backward compatibility)
+// Schema definitions for validation (kept for backwards compatibility)
 export const TTSToolSchemas = {
   synthesizeText: {
     text: z.string().min(1, "Text cannot be empty"),
     referenceAudio: z.string().optional(),
-    // Note: exaggeration and cfg_weight removed in Chatterbox Turbo
-    // Use paralinguistic tags in text instead: [laugh], [sigh], [cough], etc.
   },
   playAudio: {
     audioFile: z.string().min(1, "Audio file path cannot be empty"),

@@ -1,179 +1,301 @@
 import fs from "fs";
+import http from "http";
+import net from "net";
+import os from "os";
+import path from "path";
+import request from "supertest";
+import { createHttpApp, startApp } from "../src/server";
+import { TTSService } from "../src/core/tts-service.factory";
+import {
+  allocateUniqueAudioFile,
+  clearOwnedAudioFilesForTest,
+  ensureAudioRootDir,
+} from "../src/utils/audio-root";
+import { SynthesisBusyError } from "../src/utils/synthesis-queue";
 
-// Mock the entire server module to avoid Express import issues
-jest.mock("../src/server", () => ({
-  startApp: jest.fn().mockResolvedValue(undefined),
-}));
-
-// Mock the ChatterboxService
-jest.mock("../src/core/chatterbox.service", () => ({
-  ChatterboxService: jest.fn().mockImplementation(() => ({
+function makeStubService(overrides: Partial<TTSService> = {}): TTSService {
+  return {
     ensureReady: jest.fn().mockResolvedValue(undefined),
     synthesize: jest.fn(),
-  })),
-}));
+    getStatus: jest.fn().mockResolvedValue({
+      ready: true,
+      capabilities: ["voice-cloning"],
+      engineName: "chatterbox",
+      version: "0.2.0",
+    }),
+    shutdown: jest.fn().mockResolvedValue(undefined),
+    getEngineType: jest.fn().mockReturnValue("chatterbox"),
+    getEngineName: jest.fn().mockReturnValue("chatterbox"),
+    ...overrides,
+  } as unknown as TTSService;
+}
 
-// Mock fs operations
-jest.mock("fs", () => ({
-  ...jest.requireActual("fs"),
-  existsSync: jest.fn(),
-  mkdirSync: jest.fn(),
-  createReadStream: jest.fn(),
-  unlink: jest.fn(),
-}));
-
-// Mock stream operations
-jest.mock("stream", () => ({
-  ...jest.requireActual("stream"),
-  finished: jest.fn(),
-}));
-
-const mockFs = fs as jest.Mocked<typeof fs>;
-const mockFinished = require("stream").finished;
-
-describe("Server", () => {
-  let mockChatterbox: any;
+describe("HTTP Server (Real Express App & Lifecycle)", () => {
+  let tempRoot: string;
+  let originalApiKey: string | undefined;
+  let originalOutputDir: string | undefined;
 
   beforeEach(() => {
-    jest.clearAllMocks();
+    originalApiKey = process.env.API_KEY;
+    originalOutputDir = process.env.CHATTERBOX_OUTPUT_DIR;
+    process.env.API_KEY = "test-secret-api-key";
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lvmcp-http-test-"));
+    process.env.CHATTERBOX_OUTPUT_DIR = path.join(tempRoot, "audio-out");
+    clearOwnedAudioFilesForTest();
+  });
 
-    // Reset modules to get fresh instances
-    jest.resetModules();
-
-    // Mock file system operations
-    mockFs.existsSync.mockReturnValue(true);
-    mockFs.mkdirSync.mockReturnValue(undefined);
-    mockFs.unlink.mockImplementation((path, callback) => {
-      if (callback) callback(null);
-    });
-
-    // Mock stream finished
-    mockFinished.mockImplementation((stream: any, callback: any) => {
-      setTimeout(() => callback(null), 10);
-    });
-
-    // Create a mock readable stream
-    const mockStream = {
-      pipe: jest.fn(),
-      on: jest.fn(),
-    };
-    mockFs.createReadStream.mockReturnValue(mockStream as any);
+  afterEach(() => {
+    if (originalApiKey !== undefined) {
+      process.env.API_KEY = originalApiKey;
+    } else {
+      delete process.env.API_KEY;
+    }
+    if (originalOutputDir !== undefined) {
+      process.env.CHATTERBOX_OUTPUT_DIR = originalOutputDir;
+    } else {
+      delete process.env.CHATTERBOX_OUTPUT_DIR;
+    }
+    clearOwnedAudioFilesForTest();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
   describe("startApp", () => {
-    it("should start the server successfully", async () => {
-      const { startApp } = require("../src/server");
-      const port = 3001;
-
-      await expect(startApp(port)).resolves.toBeUndefined();
+    it("fails fast when API_KEY is not configured", async () => {
+      delete process.env.API_KEY;
+      const stub = makeStubService();
+      await expect(startApp(0, "127.0.0.1", stub)).rejects.toThrow(/API_KEY/);
     });
 
-    it("should handle initialization failure", async () => {
-      const { startApp } = require("../src/server");
-
-      // Mock the startApp to reject
-      startApp.mockRejectedValueOnce(new Error("Init failed"));
-
-      const port = 3002;
-
-      await expect(startApp(port)).rejects.toThrow("Init failed");
-    });
-  });
-
-  describe("TTS Handler", () => {
-    // Note: Testing the actual HTTP endpoints would require more complex setup
-    // These tests focus on the core logic that can be unit tested
-
-    it("should validate required text parameter", () => {
-      // This would be tested through integration tests with the actual server
-      expect(true).toBe(true); // Placeholder
-    });
-
-    it("should handle file cleanup in finally block", () => {
-      // This would be tested through integration tests
-      expect(true).toBe(true); // Placeholder
-    });
-
-    it("should validate audio path security", () => {
-      // This would be tested through integration tests
-      expect(true).toBe(true); // Placeholder
-    });
-  });
-
-});
-
-describe("File Cleanup Logic", () => {
-  beforeEach(() => {
-    jest.clearAllMocks();
-    mockFs.existsSync.mockReturnValue(true);
-    mockFs.unlink.mockImplementation((path, callback) => {
-      if (callback) callback(null);
-    });
-  });
-
-  it("should clean up files after successful streaming", () => {
-    // Mock the cleanup logic
-    const audioPath = "/tmp/local-voice-mcp/test.wav";
-
-    // Simulate the finally block logic
-    if (audioPath && mockFs.existsSync(audioPath)) {
-      const resolvedPath = require("path").resolve(audioPath);
-      const normalizedTempDir =
-        require("path").normalize("/tmp/local-voice-mcp") + require("path").sep;
-
-      if (resolvedPath.startsWith(normalizedTempDir)) {
-        mockFs.unlink(audioPath, (err) => {
-          if (err) {
-            console.error(`Error deleting temp file ${audioPath}:`, err);
-          } else {
-            console.log(`Successfully deleted temp file: ${audioPath}`);
-          }
-        });
+    it("binds to loopback (127.0.0.1) by default", async () => {
+      const stub = makeStubService();
+      const server = await startApp(0, undefined, stub);
+      try {
+        const addr = server.address();
+        expect(addr).not.toBeNull();
+        expect(typeof addr).toBe("object");
+        if (addr && typeof addr === "object") {
+          expect(addr.address).toBe("127.0.0.1");
+          expect(addr.port).toBeGreaterThan(0);
+        }
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
       }
-    }
+    });
 
-    expect(mockFs.unlink).toHaveBeenCalledWith(audioPath, expect.any(Function));
-  });
-
-  it("should not delete files outside temp directory", () => {
-    const maliciousPath = "/etc/passwd";
-
-    // Simulate the security check
-    const resolvedPath = require("path").resolve(maliciousPath);
-    const normalizedTempDir =
-      require("path").normalize("/tmp/local-voice-mcp") + require("path").sep;
-
-    if (!resolvedPath.startsWith(normalizedTempDir)) {
-      console.error(
-        `Security Alert: Skipped deletion of suspicious path: ${maliciousPath}`
+    it("rejects with EADDRINUSE when the target port is already occupied", async () => {
+      const blocker = net.createServer();
+      await new Promise<void>((resolve) =>
+        blocker.listen(0, "127.0.0.1", () => resolve())
       );
-    } else {
-      mockFs.unlink(maliciousPath, jest.fn());
-    }
+      const occupiedPort = (blocker.address() as net.AddressInfo).port;
+      const stub = makeStubService();
 
-    expect(mockFs.unlink).not.toHaveBeenCalled();
-    expect(console.error).toHaveBeenCalledWith(
-      expect.stringContaining("Security Alert")
-    );
-  });
-
-  it("should handle file deletion errors gracefully", () => {
-    const audioPath = "/tmp/local-voice-mcp/test.wav";
-
-    mockFs.unlink.mockImplementation((path, callback) => {
-      if (callback) callback(new Error("Permission denied"));
-    });
-
-    // Simulate the cleanup with error
-    mockFs.unlink(audioPath, (err) => {
-      if (err) {
-        console.error(`Error deleting temp file ${audioPath}:`, err);
+      try {
+        await expect(
+          startApp(occupiedPort, "127.0.0.1", stub)
+        ).rejects.toThrow(/EADDRINUSE|already in use/i);
+      } finally {
+        await new Promise<void>((resolve) => blocker.close(() => resolve()));
       }
     });
+  });
 
-    expect(console.error).toHaveBeenCalledWith(
-      expect.stringContaining("Error deleting temp file"),
-      expect.any(Error)
-    );
+  describe("POST /tts security, validation, and streaming", () => {
+    it("rejects unauthenticated requests BEFORE JSON parsing (including compressed bodies)", async () => {
+      const stub = makeStubService();
+      const app = createHttpApp(stub);
+
+      const res = await request(app)
+        .post("/tts")
+        .set("Content-Type", "application/json")
+        .set("Content-Encoding", "gzip")
+        .send("not-even-valid-gzip");
+
+      expect(res.status).toBe(401);
+      expect(stub.synthesize).not.toHaveBeenCalled();
+    });
+
+    it("rejects non-JSON Content-Type with 415 and compressed JSON with 415", async () => {
+      const stub = makeStubService();
+      const app = createHttpApp(stub);
+
+      const wrongType = await request(app)
+        .post("/tts")
+        .set("x-api-key", "test-secret-api-key")
+        .set("Content-Type", "text/plain")
+        .send("hello");
+      expect(wrongType.status).toBe(415);
+
+      const compressed = await request(app)
+        .post("/tts")
+        .set("x-api-key", "test-secret-api-key")
+        .set("Content-Type", "application/json")
+        .set("Content-Encoding", "gzip")
+        .send(Buffer.from([0x1f, 0x8b, 0x08]));
+      expect(compressed.status).toBe(415);
+    });
+
+    it("returns 400 for malformed JSON, control-only text, and options: null", async () => {
+      const stub = makeStubService();
+      const app = createHttpApp(stub);
+
+      const badJson = await request(app)
+        .post("/tts")
+        .set("x-api-key", "test-secret-api-key")
+        .set("Content-Type", "application/json")
+        .send("{broken-json");
+      expect(badJson.status).toBe(400);
+
+      const controlOnly = await request(app)
+        .post("/tts")
+        .set("x-api-key", "test-secret-api-key")
+        .set("Content-Type", "application/json")
+        .send({ text: "\x07\x08   \x1b" });
+      expect(controlOnly.status).toBe(400);
+
+      const nullOptions = await request(app)
+        .post("/tts")
+        .set("x-api-key", "test-secret-api-key")
+        .set("Content-Type", "application/json")
+        .send({ text: "Hello", options: null });
+      expect(nullOptions.status).toBe(400);
+      expect(stub.synthesize).not.toHaveBeenCalled();
+    });
+
+    it("returns 429 when synthesis concurrency queue is full", async () => {
+      const stub = makeStubService({
+        synthesize: jest.fn().mockRejectedValue(new SynthesisBusyError()),
+      });
+      const app = createHttpApp(stub);
+
+      const res = await request(app)
+        .post("/tts")
+        .set("x-api-key", "test-secret-api-key")
+        .set("Content-Type", "application/json")
+        .send({ text: "Hello busy world" });
+
+      expect(res.status).toBe(429);
+    });
+
+    it("streams WAV audio from a custom output directory override and deletes the temp file after completion", async () => {
+      let createdFile = "";
+      const wavPayload = Buffer.from("RIFF....WAVEfmt test-audio-bytes");
+      const stub = makeStubService({
+        synthesize: jest.fn().mockImplementation(async () => {
+          createdFile = allocateUniqueAudioFile("http-test", "chatterbox");
+          fs.writeFileSync(createdFile, wavPayload);
+          return createdFile;
+        }),
+      });
+      const app = createHttpApp(stub);
+
+      const res = await request(app)
+        .post("/tts")
+        .set("x-api-key", "test-secret-api-key")
+        .set("Content-Type", "application/json")
+        .send({ text: "Hello custom root" });
+
+      expect(res.status).toBe(200);
+      expect(res.headers["content-type"]).toContain("audio/wav");
+      expect(Buffer.from(res.body)).toEqual(wavPayload);
+      expect(createdFile).not.toBe("");
+
+      // Wait briefly for server's async finally block to finish unlinking
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && fs.existsSync(createdFile)) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(fs.existsSync(createdFile)).toBe(false);
+    });
+
+    it("refuses to stream or delete a symlink pointing outside the owned audio root", async () => {
+      const outsideSecret = path.join(tempRoot, "secret.wav");
+      fs.writeFileSync(outsideSecret, "TOP_SECRET_DATA");
+
+      const audioRoot = ensureAudioRootDir("chatterbox");
+      const symlinkPath = path.join(audioRoot, "evil-link.wav");
+      fs.symlinkSync(outsideSecret, symlinkPath);
+
+      const stub = makeStubService({
+        synthesize: jest.fn().mockResolvedValue(symlinkPath),
+      });
+      const app = createHttpApp(stub);
+
+      const res = await request(app)
+        .post("/tts")
+        .set("x-api-key", "test-secret-api-key")
+        .set("Content-Type", "application/json")
+        .send({ text: "Hello symlink" });
+
+      expect(res.status).toBe(500);
+      expect(fs.existsSync(outsideSecret)).toBe(true);
+      expect(fs.readFileSync(outsideSecret, "utf-8")).toBe("TOP_SECRET_DATA");
+    });
+
+    it("cleans up the temp WAV and closes file handle when a client disconnects mid-stream", async () => {
+      let createdFile = "";
+      // Create a 2MB WAV payload so streaming takes multiple chunks and allows mid-transfer abort
+      const largePayload = Buffer.alloc(2 * 1024 * 1024, 0x41);
+      const stub = makeStubService({
+        synthesize: jest.fn().mockImplementation(async () => {
+          createdFile = allocateUniqueAudioFile("http-abort", "chatterbox");
+          fs.writeFileSync(createdFile, largePayload);
+          return createdFile;
+        }),
+      });
+
+      const server = await startApp(0, "127.0.0.1", stub);
+      const port = (server.address() as net.AddressInfo).port;
+
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let done = false;
+          const finish = (err?: Error) => {
+            if (done) return;
+            done = true;
+            clearTimeout(guard);
+            if (err) reject(err);
+            else resolve();
+          };
+          const guard = setTimeout(
+            () => finish(new Error("Timed out waiting for chunk")),
+            5000
+          );
+          const req = http.request(
+            {
+              host: "127.0.0.1",
+              port,
+              path: "/tts",
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "x-api-key": "test-secret-api-key",
+              },
+            },
+            (res) => {
+              res.once("data", () => {
+                // Abruptly disconnect after first chunk
+                req.destroy();
+                finish();
+              });
+            }
+          );
+          req.on("error", () => finish());
+          req.write(JSON.stringify({ text: "Disconnect test" }));
+          req.end();
+        });
+
+        // Wait briefly for server pipeline teardown + finally unlink
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline && (!createdFile || fs.existsSync(createdFile))) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+
+        expect(createdFile).not.toBe("");
+        expect(fs.existsSync(createdFile)).toBe(false);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
   });
 });

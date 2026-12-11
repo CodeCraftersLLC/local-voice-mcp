@@ -16,11 +16,22 @@ export interface QuietModeStatus {
   quietUntil?: string;
 }
 
-const ISO_DATE_PREFIX_REGEX = /^(\d{4})-(\d{2})-(\d{2})(?:[T ]|$)/i;
-const ISO_TIME_PART_REGEX =
-  /^\d{4}-\d{2}-\d{2}[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/i;
-const ISO_WITHOUT_TZ_REGEX =
-  /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/i;
+/**
+ * Single shared ISO-8601 timestamp grammar enforced identically in both
+ * TypeScript (src/utils/user-config.ts) and Python (scripts/tray_app.py):
+ *   YYYY-MM-DD[T| ]HH:MM[:SS[.fraction]][Z|z|±HH:MM|±HHMM]
+ *
+ * Explicitly rejects:
+ * - Date-only strings (e.g. "2030-04-01")
+ * - Hour-only strings (e.g. "2030-04-01T12")
+ * - Impossible calendar dates (e.g. "2026-02-30T12:00:00Z")
+ * - Out-of-range clock values (e.g. hour 24, minute 60, second 60)
+ * - Out-of-range timezone offsets (e.g. +25:00, +00:60)
+ *
+ * Timestamps without a timezone suffix are interpreted as UTC in both languages.
+ */
+export const STRICT_ISO_TIMESTAMP_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?$/;
 
 /**
  * Expand a leading home-directory shorthand (~) to match Python's os.path.expanduser.
@@ -46,6 +57,67 @@ export function getUserConfigPath(): string {
     return path.resolve(expandHomeDir(override));
   }
   return path.join(os.homedir(), ".local-voice-mcp", "config.json");
+}
+
+/**
+ * Parse an ISO-8601 timestamp using the strict cross-language grammar shared
+ * with scripts/tray_app.py. Returns UTC epoch milliseconds or NaN if invalid.
+ */
+export function parseIsoTimestampUtc(value: string): number {
+  if (typeof value !== "string") {
+    return Number.NaN;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return Number.NaN;
+  }
+
+  const match = STRICT_ISO_TIMESTAMP_REGEX.exec(trimmed);
+  if (!match) {
+    return Number.NaN;
+  }
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] !== undefined ? Number(match[6]) : 0;
+  const fracRaw = match[7] ?? "";
+  const ms = fracRaw ? Number(fracRaw.padEnd(3, "0").slice(0, 3)) : 0;
+
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    return Number.NaN;
+  }
+  if (hour > 23 || minute > 59 || second > 59) {
+    return Number.NaN;
+  }
+
+  // Validate exact calendar date (rejects Feb 30, Apr 31, non-leap Feb 29, etc.)
+  const checkDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    checkDate.getUTCFullYear() !== year ||
+    checkDate.getUTCMonth() !== month - 1 ||
+    checkDate.getUTCDate() !== day
+  ) {
+    return Number.NaN;
+  }
+
+  let offsetMinutes = 0;
+  if (match[9]) {
+    const sign = match[9] === "-" ? -1 : 1;
+    const tzHours = Number(match[10]);
+    const tzMins = Number(match[11]);
+    if (tzHours > 23 || tzMins > 59) {
+      return Number.NaN;
+    }
+    offsetMinutes = sign * (tzHours * 60 + tzMins);
+  }
+
+  const utcMs =
+    Date.UTC(year, month - 1, day, hour, minute, second, ms) -
+    offsetMinutes * 60_000;
+  return Number.isFinite(utcMs) ? utcMs : Number.NaN;
 }
 
 /**
@@ -84,50 +156,6 @@ export function normalizeUserConfig(raw: Record<string, unknown>): UserConfig {
   }
 
   return normalized;
-}
-
-/**
- * Parse an ISO-8601 timestamp consistently with scripts/tray_app.py:
- * - Rejects impossible calendar dates (e.g., 2026-02-30) that Date.parse would roll forward.
- * - Normalizes timezone-less date-time strings to UTC rather than local time.
- */
-export function parseIsoTimestampUtc(value: string): number {
-  const trimmed = value.trim();
-  if (!trimmed) {
-    return Number.NaN;
-  }
-
-  const dateMatch = ISO_DATE_PREFIX_REGEX.exec(trimmed);
-  if (dateMatch) {
-    const year = Number(dateMatch[1]);
-    const month = Number(dateMatch[2]);
-    const day = Number(dateMatch[3]);
-    const checkDate = new Date(Date.UTC(year, month - 1, day));
-    if (
-      checkDate.getUTCFullYear() !== year ||
-      checkDate.getUTCMonth() !== month - 1 ||
-      checkDate.getUTCDate() !== day
-    ) {
-      return Number.NaN;
-    }
-  }
-
-  // Reject out-of-range time components (e.g., hour 24 such as 2030-03-01T24:00:00)
-  // that V8 Date.parse rolls into the next day while Python fromisoformat rejects.
-  const timeMatch = ISO_TIME_PART_REGEX.exec(trimmed);
-  if (timeMatch) {
-    const hour = Number(timeMatch[1]);
-    const minute = Number(timeMatch[2]);
-    const second = timeMatch[3] !== undefined ? Number(timeMatch[3]) : 0;
-    if (hour > 23 || minute > 59 || second > 59) {
-      return Number.NaN;
-    }
-  }
-
-  const normalized = ISO_WITHOUT_TZ_REGEX.test(trimmed)
-    ? `${trimmed.replace(/[ t]/i, "T")}Z`
-    : trimmed;
-  return Date.parse(normalized);
 }
 
 /**
@@ -178,9 +206,6 @@ export function loadRawUserConfigStrict(): Record<string, unknown> {
 
 /**
  * Read, parse, and normalize the user configuration file strictly.
- * Returns {} if the file does not exist (ENOENT). Throws on read, JSON syntax,
- * or non-object root errors; invalid individual field values are ignored during
- * normalization.
  */
 export function loadUserConfigStrict(): UserConfig {
   return normalizeUserConfig(loadRawUserConfigStrict());
@@ -194,9 +219,7 @@ export function loadUserConfig(): UserConfig {
   try {
     return loadUserConfigStrict();
   } catch (error) {
-    logger.warn(
-      error instanceof Error ? error.message : String(error)
-    );
+    logger.warn(error instanceof Error ? error.message : String(error));
     return {};
   }
 }
@@ -215,7 +238,10 @@ export function getQuietModeStatus(
     };
   }
 
-  if (typeof config.quietUntil === "string" && config.quietUntil.trim().length > 0) {
+  if (
+    typeof config.quietUntil === "string" &&
+    config.quietUntil.trim().length > 0
+  ) {
     const untilMs = parseIsoTimestampUtc(config.quietUntil);
     if (!Number.isNaN(untilMs) && untilMs > nowMs) {
       return {

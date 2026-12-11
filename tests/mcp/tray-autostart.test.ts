@@ -11,15 +11,13 @@ jest.mock("child_process", () => ({
   ...jest.requireActual("child_process"),
   spawn: jest.fn(),
 }));
-jest.mock("get-port", () => ({
-  __esModule: true,
-  default: jest.fn().mockResolvedValue(59125),
-}));
 jest.mock("../../src/mcp/mcp-server", () => ({
   createMCPServer: jest.fn(),
+  shutdownMCPServer: jest.fn(),
 }));
 jest.mock("../../src/server", () => ({
   startApp: jest.fn(),
+  shutdownHttpServer: jest.fn(),
 }));
 
 import { maybeStartTrayHelper } from "../../src/mcp-server";

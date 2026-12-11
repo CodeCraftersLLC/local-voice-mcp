@@ -17,6 +17,9 @@
     "url": "https://github.com/CodeCraftersLLC/local-voice-mcp/issues"
   },
   "homepage": "https://github.com/CodeCraftersLLC/local-voice-mcp#readme",
+  "engines": {
+    "node": ">=18.0.0"
+  },
   "scripts": {
     "test": "npx jest && npm run test:python",
     "test:python": "node -e \"const {spawnSync}=require('child_process');const cands=[process.env.TRAY_PYTHON_PATH,process.env.PYTHON_PATH,...(process.platform==='win32'?['python','py','python3']:['python3','python'])].filter(Boolean);const py=cands.find(c=>{const r=spawnSync(c,['--version'],{stdio:'ignore'});return !r.error&&r.status===0;});if(!py){console.error('Python not found');process.exit(1);}const r=spawnSync(py,['-B','-m','unittest','discover','-s','tests/scripts','-v'],{stdio:'inherit'});process.exit(r.status??1);\"",
@@ -25,9 +28,10 @@
     "start": "ts-node src/server.ts",
     "start:mcp": "npm run build && node dist/mcp-server.js",
     "dev:mcp": "ts-node src/mcp-server.ts",
-    "dev:http": "MCP_MODE=http ts-node src/mcp-server.ts",
-    "prepublishOnly": "npm test && npm run build",
-    "version": "npm run build && git add -A dist",
+    "dev:http": "ts-node src/server.ts",
+    "prepack": "npm run build",
+    "prepublishOnly": "node scripts/sync-version.js --check && npm test && npm run build",
+    "version": "node scripts/sync-version.js && git add server.json",
     "postversion": "git push && git push --tags"
   },
   "keywords": [
@@ -64,9 +68,8 @@
     "@types/body-parser": "^1.19.5",
     "@types/express": "^5.0.2",
     "axios": "^1.9.0",
-    "body-parser": "^2.2.0",
-    "express": "^5.1.0",
-    "get-port": "^7.1.0",
+    "body-parser": "^2.4.0",
+    "express": "^5.3.0",
     "zod": "^3.25.42"
   }
 }

@@ -1,79 +1,80 @@
 const axios = require("axios");
 const fs = require("fs");
+const { pipeline } = require("stream/promises");
 
-// Replace with your actual API key if required
-const API_KEY = "your-api-key-here";
+const API_KEY = process.env.API_KEY;
+const SERVER_URL = process.env.TTS_URL || "http://127.0.0.1:59125/tts";
+const OUTPUT_FILE = "test_output.wav";
+
+async function readStreamToString(stream) {
+  const chunks = [];
+  for await (const chunk of stream) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+  }
+  return Buffer.concat(chunks).toString("utf-8");
+}
 
 async function testTTS() {
-  try {
-    const response = await axios.post(
-      "http://localhost:59125/tts",
-      {
-        // text: 'Hello world, this is a test of the Chatterbox TTS system',
-        text: "Now let's make my mum's favourite. So three mars bars into the pan. Then we add the tuna and just stir for a bit, just let the chocolate and fish infuse. A sprinkle of olive oil and some tomato ketchup. Now smell that. Oh boy this is going to be incredible.",
-        options: {
-          referenceAudio: "female-reference-voice.wav",
-          exaggeration: 1.0,
-          cfg_weight: 1.0,
-        },
+  if (!API_KEY) {
+    throw new Error("API_KEY environment variable is required.");
+  }
+
+  const response = await axios.post(
+    SERVER_URL,
+    {
+      text: "Hello world, this is a test of the Local Voice MCP HTTP server.",
+      options: {
+        referenceAudio: "female-reference-voice.wav",
       },
-      {
-        responseType: "stream",
-        headers: {
-          "x-api-key": API_KEY,
-        },
-      }
-    );
-
-    const writer = fs.createWriteStream("test_output.wav");
-    response.data.pipe(writer);
-
-    return new Promise((resolve, reject) => {
-      let finished = false;
-
-      const cleanup = () => {
-        if (!finished) {
-          finished = true;
-          return true;
-        }
-        return false;
-      };
-
-      writer.on("finish", () => {
-        if (cleanup()) {
-          resolve();
-        }
-      });
-
-      writer.on("error", (err) => {
-        if (cleanup()) {
-          reject(err);
-        } else {
-          console.error("Error after finish:", err);
-        }
-      });
-    });
-  } catch (error) {
-    if (error.response) {
-      // The request was made and the server responded with a status code
-      console.error(`Test failed with status ${error.response.status}:`);
-      try {
-        // Try to parse JSON error response
-        const errorBody = JSON.parse(error.response.data);
-        console.error("Error details:", errorBody);
-      } catch (e) {
-        console.error("Response data:", e.response ? e.response.data : e);
-      }
-    } else if (error.request) {
-      // The request was made but no response was received
-      console.error("No response received:", error.message);
-    } else {
-      // Something happened in setting up the request
-      console.error("Request setup error:", error.message);
+    },
+    {
+      responseType: "stream",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": API_KEY,
+      },
     }
+  );
+
+  const writer = fs.createWriteStream(OUTPUT_FILE);
+  try {
+    await pipeline(response.data, writer);
+  } catch (err) {
+    try {
+      if (fs.existsSync(OUTPUT_FILE)) {
+        fs.unlinkSync(OUTPUT_FILE);
+      }
+    } catch {
+      // Ignore cleanup errors
+    }
+    throw err;
   }
 }
 
-testTTS().then(() => {
-  console.log("Test completed. Audio saved to test_output.wav");
-});
+testTTS()
+  .then(() => {
+    console.log(`Test completed. Audio saved to ${OUTPUT_FILE}`);
+  })
+  .catch(async (error) => {
+    if (error && error.response) {
+      console.error(`Test failed with status ${error.response.status}:`);
+      try {
+        const raw =
+          error.response.data && typeof error.response.data.on === "function"
+            ? await readStreamToString(error.response.data)
+            : String(error.response.data ?? "");
+        try {
+          console.error("Error details:", JSON.parse(raw));
+        } catch {
+          console.error("Response data:", raw);
+        }
+      } catch (readErr) {
+        console.error("Failed to read error response:", readErr.message);
+      }
+    } else if (error && error.request) {
+      console.error("No response received:", error.message);
+    } else {
+      console.error("Request error:", error ? error.message : error);
+    }
+    process.exit(1);
+  });

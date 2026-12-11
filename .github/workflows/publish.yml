@@ -23,38 +23,78 @@ jobs:
           node-version: "24"
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
+
+      - name: Verify package and registry version metadata match
+        run: node scripts/sync-version.js --check
 
       - name: Run tests
         run: npm test
 
-      - name: Build project
-        run: npm run build
-
-      - name: Check if version exists
-        id: version-check
+      - name: Build project and verify packed tarball
         run: |
+          set -euo pipefail
+          TARBALL="$(npm pack --silent | tail -n 1)"
+          tar -tzf "$TARBALL" | grep -q '^package/dist/server.js$'
+          tar -tzf "$TARBALL" | grep -q '^package/dist/mcp-server.js$'
+          tar -tzf "$TARBALL" | grep -q '^package/dist/tray-cli.js$'
+          rm -f "$TARBALL"
+
+      - name: Check npm publication state
+        id: npm-check
+        run: |
+          set -euo pipefail
           PACKAGE_VERSION=$(node -p "require('./package.json').version")
           PACKAGE_NAME=$(node -p "require('./package.json').name")
 
-          if npm view "$PACKAGE_NAME@$PACKAGE_VERSION" version 2>/dev/null; then
+          set +e
+          VIEW_OUT=$(npm view "$PACKAGE_NAME@$PACKAGE_VERSION" version 2>&1)
+          VIEW_CODE=$?
+          set -e
+
+          if [ "$VIEW_CODE" -eq 0 ] && [ "$VIEW_OUT" = "$PACKAGE_VERSION" ]; then
             echo "Version $PACKAGE_VERSION already exists on npm"
-            echo "should_publish=false" >> $GITHUB_OUTPUT
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          elif echo "$VIEW_OUT" | grep -qiE "E404|404 Not Found|No match found"; then
+            echo "Version $PACKAGE_VERSION confirmed missing on npm, will publish"
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
           else
-            echo "Version $PACKAGE_VERSION does not exist, will publish"
-            echo "should_publish=true" >> $GITHUB_OUTPUT
+            echo "Failed to query npm registry for $PACKAGE_NAME@$PACKAGE_VERSION (exit $VIEW_CODE):" >&2
+            echo "$VIEW_OUT" >&2
+            exit 1
           fi
 
       - name: Publish to NPM (Trusted Publishing OIDC)
-        if: steps.version-check.outputs.should_publish == 'true'
+        if: steps.npm-check.outputs.should_publish == 'true'
         run: npm publish --provenance --access public
 
-      - name: Skip publishing
-        if: steps.version-check.outputs.should_publish == 'false'
-        run: echo "Skipping publish - version already exists on npm"
+      - name: Skip npm publishing
+        if: steps.npm-check.outputs.should_publish == 'false'
+        run: echo "Skipping npm publish - version already exists on npm"
+
+      - name: Check MCP Registry publication state
+        id: mcp-check
+        run: |
+          set -euo pipefail
+          SERVER_NAME=$(node -p "encodeURIComponent(require('./server.json').name)")
+          SERVER_VERSION=$(node -p "encodeURIComponent(require('./server.json').version)")
+          URL="https://registry.modelcontextprotocol.io/v0.1/servers/${SERVER_NAME}/versions/${SERVER_VERSION}"
+
+          HTTP_CODE=$(curl -sS -o /tmp/mcp-registry-check.out -w "%{http_code}" "$URL")
+          if [ "$HTTP_CODE" = "200" ]; then
+            echo "Version already exists on MCP Registry"
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          elif [ "$HTTP_CODE" = "404" ]; then
+            echo "Version confirmed missing on MCP Registry, will publish"
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Failed to query MCP Registry ($URL): HTTP $HTTP_CODE" >&2
+            cat /tmp/mcp-registry-check.out >&2 || true
+            exit 1
+          fi
 
       - name: Install MCP Publisher
-        if: steps.version-check.outputs.should_publish == 'true'
+        if: steps.mcp-check.outputs.should_publish == 'true'
         run: |
           set -euo pipefail
           os="$(uname -s | tr '[:upper:]' '[:lower:]')"
@@ -62,9 +102,13 @@ jobs:
           curl -fSL "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.20/mcp-publisher_${os}_${arch}.tar.gz" | tar xz mcp-publisher
 
       - name: Login to MCP Registry
-        if: steps.version-check.outputs.should_publish == 'true'
+        if: steps.mcp-check.outputs.should_publish == 'true'
         run: ./mcp-publisher login github-oidc
 
       - name: Publish to MCP Registry
-        if: steps.version-check.outputs.should_publish == 'true'
+        if: steps.mcp-check.outputs.should_publish == 'true'
         run: ./mcp-publisher publish
+
+      - name: Skip MCP Registry publishing
+        if: steps.mcp-check.outputs.should_publish == 'false'
+        run: echo "Skipping MCP Registry publish - version already exists"

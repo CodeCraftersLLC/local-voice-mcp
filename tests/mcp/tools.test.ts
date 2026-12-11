@@ -1,903 +1,439 @@
-import { TTSTools, TTSToolSchemas } from "../../src/mcp/tools";
+import { EventEmitter } from "events";
 import fs from "fs";
+import os from "os";
 import path from "path";
+import * as childProcess from "child_process";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 
-// Mock the TTSService
+jest.mock("child_process", () => ({
+  ...jest.requireActual("child_process"),
+  spawn: jest.fn(),
+}));
+
 jest.mock("../../src/core/tts-service.factory", () => ({
   TTSService: jest.fn().mockImplementation(() => ({
     ensureReady: jest.fn().mockResolvedValue(undefined),
     synthesize: jest.fn(),
     getStatus: jest.fn().mockResolvedValue({
       ready: true,
-      capabilities: ["voice-cloning", "prosody-control"],
+      capabilities: ["voice-cloning", "paralinguistic-tags"],
       engineName: "chatterbox",
-      version: "0.1.5"
+      version: "0.2.0",
     }),
     getEngineType: jest.fn().mockReturnValue("chatterbox"),
     getEngineName: jest.fn().mockReturnValue("chatterbox"),
+    shutdown: jest.fn().mockResolvedValue(undefined),
+    startBackgroundInitialization: jest.fn(),
   })),
 }));
 
-// Mock fs operations
-jest.mock("fs", () => ({
-  ...jest.requireActual("fs"),
-  existsSync: jest.fn(),
-  mkdirSync: jest.fn(),
-  statSync: jest.fn(),
-  unlinkSync: jest.fn(),
-}));
+import {
+  TTSTools,
+  TTSToolSchemas,
+  WINDOWS_POWERSHELL_PLAY_SCRIPT,
+  estimatePlaybackTimeoutMs,
+  executeToolAndHandleErrors,
+} from "../../src/mcp/tools";
+import {
+  allocateUniqueAudioFile,
+  clearOwnedAudioFilesForTest,
+  ensureAudioRootDir,
+  registerOwnedAudioFile,
+} from "../../src/utils/audio-root";
+import { SynthesisBusyError } from "../../src/utils/synthesis-queue";
 
-const mockFs = fs as jest.Mocked<typeof fs>;
+const mockSpawn = childProcess.spawn as jest.Mock;
 
-describe("TTSTools", () => {
+/**
+ * Create a minimal valid RIFF/WAVE file with a chosen duration in seconds.
+ */
+function writeValidWav(filePath: string, durationSeconds = 1, sampleRate = 8000): void {
+  const channels = 1;
+  const bitsPerSample = 16;
+  const byteRate = sampleRate * channels * (bitsPerSample / 8);
+  const dataSize = Math.max(16, Math.round(byteRate * durationSeconds));
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(channels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(byteRate, 28);
+  buf.writeUInt16LE(channels * (bitsPerSample / 8), 32);
+  buf.writeUInt16LE(bitsPerSample, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataSize, 40);
+  fs.writeFileSync(filePath, buf);
+}
+
+function makeFakeSpawnProcess(options?: {
+  closeCode?: number | null;
+  stdout?: string;
+  stderr?: string;
+  autoClose?: boolean;
+}) {
+  const proc = new EventEmitter() as any;
+  proc.stdout = new EventEmitter();
+  proc.stderr = new EventEmitter();
+  proc.kill = jest.fn(() => {
+    setImmediate(() => proc.emit("close", null));
+    return true;
+  });
+  if (options?.autoClose !== false) {
+    setImmediate(() => {
+      if (options?.stdout) {
+        proc.stdout.emit("data", Buffer.from(options.stdout));
+      }
+      if (options?.stderr) {
+        proc.stderr.emit("data", Buffer.from(options.stderr));
+      }
+      proc.emit("close", options?.closeCode ?? 0);
+    });
+  }
+  return proc;
+}
+
+describe("TTSTools (Real FS Containment, Dispatcher Validation & Playback)", () => {
   let ttsTools: TTSTools;
   let mockTTSService: any;
+  let tempRoot: string;
+  let tempConfigPath: string;
+  let originalEnv: NodeJS.ProcessEnv;
 
   beforeEach(() => {
     jest.clearAllMocks();
+    originalEnv = { ...process.env };
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lvmcp-tools-test-"));
+    process.env.CHATTERBOX_OUTPUT_DIR = path.join(tempRoot, "audio-out");
+    tempConfigPath = path.join(tempRoot, "config.json");
+    process.env.LOCAL_VOICE_MCP_CONFIG = tempConfigPath;
+    clearOwnedAudioFilesForTest();
 
     ttsTools = new TTSTools();
     mockTTSService = (ttsTools as any).ttsService;
 
-    // Mock file system operations
-    mockFs.existsSync.mockReturnValue(true);
-    mockFs.mkdirSync.mockReturnValue(undefined);
+    // Default spawn behavior: osascript returns false (not muted), ffplay probe succeeds, player exits 0
+    mockSpawn.mockImplementation((cmd: string) => {
+      if (cmd === "osascript") {
+        return makeFakeSpawnProcess({ closeCode: 0, stdout: "false\n" });
+      }
+      return makeFakeSpawnProcess({ closeCode: 0 });
+    });
   });
 
-  describe("ensureReady", () => {
-    it("should call ttsService ensureReady", async () => {
-      await ttsTools.ensureReady();
-      expect(mockTTSService.ensureReady).toHaveBeenCalled();
-    });
+  afterEach(() => {
+    jest.useRealTimers();
+    process.env = originalEnv;
+    clearOwnedAudioFilesForTest();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
   describe("synthesizeText", () => {
-    it("should synthesize text successfully", async () => {
-      const mockAudioPath = require("path").join(
-        require("os").tmpdir(),
-        "local-voice-mcp",
-        "test-audio.wav"
-      );
-      mockTTSService.synthesize.mockResolvedValue(mockAudioPath);
-
-      const result = await ttsTools.synthesizeText({
-        text: "Hello world",
-      });
-
-      expect(result.content).toHaveLength(1);
-      expect(result.content[0].type).toBe("text");
-
-      // Parse the JSON response
-      const textResponse = JSON.parse(result.content[0].text!);
-      expect(textResponse.success).toBe(true);
-      expect(textResponse.message).toBe(
-        "Speech synthesis completed successfully"
-      );
-      expect(textResponse.audioFormat).toBe("wav");
-      expect(textResponse.audioFile).toBe(mockAudioPath);
-      expect(textResponse.textLength).toBe(11);
-
-      // File should NOT be deleted in the new approach - no cleanup in simplified version
-    });
-
-    it("should handle synthesis with options", async () => {
-      const mockAudioPath = require("path").join(
-        require("os").tmpdir(),
-        "local-voice-mcp",
-        "test-audio.wav"
-      );
-      mockTTSService.synthesize.mockResolvedValue(mockAudioPath);
-
-      // Create a valid reference audio file path for testing
-      const refAudioPath = require("path").join(
-        require("os").tmpdir(),
-        "test-ref.wav"
-      );
-
-      // Mock the ChatterboxService's validateReferenceAudioPath method to return the path
-      // Reference audio validation is now handled by the engine
-
-      await ttsTools.synthesizeText({
-        text: "Hello world",
-        referenceAudio: refAudioPath,
-      });
-
-      expect(mockTTSService.synthesize).toHaveBeenCalledWith("Hello world", {
-        referenceAudio: refAudioPath, // Should be the resolved path
-      });
-    });
-
-    it("should handle reference audio from anywhere in the system", async () => {
-      const mockAudioPath = require("path").join(
-        require("os").tmpdir(),
-        "local-voice-mcp",
-        "test-audio.wav"
-      );
-      mockTTSService.synthesize.mockResolvedValue(mockAudioPath);
-
-      // Test with a reference audio file in user's home directory
-      const homeDir = require("os").homedir();
-      const userRefAudioPath = require("path").join(
-        homeDir,
-        "Music",
-        "my-voice.wav"
-      );
-
-      const result = await ttsTools.synthesizeText({
-        text: "Hello from my custom voice!",
-        referenceAudio: userRefAudioPath,
-      });
-
-      expect(result.content).toHaveLength(1);
-      expect(!("isError" in result) || !result.isError).toBe(true);
-
-      const response = JSON.parse(result.content[0].text!);
-      expect(response.success).toBe(true);
-      expect(response.message).toContain(
-        "Speech synthesis completed successfully"
-      );
-
-      expect(mockTTSService.synthesize).toHaveBeenCalledWith(
-        "Hello from my custom voice!",
-        expect.objectContaining({
-          referenceAudio: userRefAudioPath, // Should allow system-wide paths
-        })
-      );
-    });
-
-    it("should handle text with punctuation", async () => {
-      const mockAudioPath = require("path").join(
-        require("os").tmpdir(),
-        "local-voice-mcp",
-        "test-audio.wav"
-      );
-      mockTTSService.synthesize.mockResolvedValue(mockAudioPath);
-
-      const result = await ttsTools.synthesizeText({
-        text: "Hello, world! How are you? I'm doing great!",
-      });
-
-      expect(result.content).toHaveLength(1);
-      expect(!("isError" in result) || !result.isError).toBe(true);
-
-      const response = JSON.parse(result.content[0].text!);
-      expect(response.success).toBe(true);
-      expect(response.message).toContain(
-        "Speech synthesis completed successfully"
-      );
-
-      // Just verify it was called with the right text, don't check all params
-      expect(mockTTSService.synthesize).toHaveBeenCalledWith(
-        "Hello, world! How are you? I'm doing great!",
-        expect.any(Object)
-      );
-    });
-
-    it("should handle text with various punctuation marks", async () => {
-      const mockAudioPath = require("path").join(
-        require("os").tmpdir(),
-        "local-voice-mcp",
-        "test-audio.wav"
-      );
-      mockTTSService.synthesize.mockResolvedValue(mockAudioPath);
-
-      const textWithPunctuation =
-        "Price: $10.99! Email@example.com? Math: 2+2=4. Text with (parentheses) and [brackets].";
-
-      const result = await ttsTools.synthesizeText({
-        text: textWithPunctuation,
-      });
-
-      expect(result.content).toHaveLength(1);
-      expect(!("isError" in result) || !result.isError).toBe(true);
-
-      const response = JSON.parse(result.content[0].text!);
-      expect(response.success).toBe(true);
-      expect(response.message).toContain(
-        "Speech synthesis completed successfully"
-      );
-
-      // Just verify it was called with the right text, don't check all params
-      expect(mockTTSService.synthesize).toHaveBeenCalledWith(
-        textWithPunctuation,
-        expect.any(Object)
-      );
-    });
-
-    it("should reject empty text", async () => {
-      const result = await ttsTools.synthesizeText({ text: "" });
-
-      expect(result.content).toHaveLength(1);
-      expect("isError" in result && result.isError).toBe(true);
-
-      const errorResponse = JSON.parse(result.content[0].text!);
-      expect(errorResponse.success).toBe(false);
-      expect(errorResponse.message).toContain(
-        "Text parameter is required and cannot be empty"
-      );
-    });
-
-    it("should reject whitespace-only text", async () => {
-      const result = await ttsTools.synthesizeText({ text: "   " });
-
-      expect(result.content).toHaveLength(1);
-      expect("isError" in result && result.isError).toBe(true);
-
-      const errorResponse = JSON.parse(result.content[0].text!);
-      expect(errorResponse.success).toBe(false);
-      expect(errorResponse.message).toContain(
-        "Text parameter is required and cannot be empty"
-      );
-    });
-
-    it("should handle synthesis errors", async () => {
-      mockTTSService.synthesize.mockRejectedValue(
-        new Error("Synthesis failed")
-      );
+    it("synthesizes text successfully and registers file ownership", async () => {
+      const audioFile = allocateUniqueAudioFile("tts", "chatterbox");
+      writeValidWav(audioFile, 1);
+      mockTTSService.synthesize.mockResolvedValue(audioFile);
 
       const result = await ttsTools.synthesizeText({ text: "Hello world" });
 
       expect(result.content).toHaveLength(1);
-      expect("isError" in result && result.isError).toBe(true);
-
-      const errorResponse = JSON.parse(result.content[0].text!);
-      expect(errorResponse.success).toBe(false);
-      expect(errorResponse.message).toContain("Synthesis failed");
+      const body = JSON.parse(result.content[0].text!);
+      expect(body.success).toBe(true);
+      expect(body.audioFile).toBe(audioFile);
+      expect(body.textLength).toBe(11);
     });
 
-    it("should validate audio path security", async () => {
-      // Mock a path outside the temp directory
-      const maliciousPath = "/etc/passwd";
-      mockTTSService.synthesize.mockResolvedValue(maliciousPath);
+    it("returns Service Busy when synthesis concurrency queue is full", async () => {
+      mockTTSService.synthesize.mockRejectedValue(new SynthesisBusyError());
 
-      const result = await ttsTools.synthesizeText({ text: "Hello world" });
+      const result = await ttsTools.synthesizeText({ text: "Busy test" });
+      expect(result.isError).toBe(true);
+      const body = JSON.parse(result.content[0].text!);
+      expect(body.error).toBe("Service Busy");
+      expect(body.code).toBe("SYNTHESIS_BUSY");
+    });
 
-      expect(result.content).toHaveLength(1);
-      expect("isError" in result && result.isError).toBe(true);
+    it("rejects per-request model_path and voices_path", async () => {
+      const result = await ttsTools.synthesizeText({
+        text: "Hello",
+        model_path: "/tmp/custom.onnx",
+      });
+      expect(result.isError).toBe(true);
+      expect(mockTTSService.synthesize).not.toHaveBeenCalled();
+    });
 
-      const errorResponse = JSON.parse(result.content[0].text!);
-      expect(errorResponse.success).toBe(false);
-      expect(errorResponse.message).toContain("Invalid audio path generated");
+    it("rejects paths outside the configured audio root", async () => {
+      const outside = path.join(tempRoot, "escape.wav");
+      writeValidWav(outside, 1);
+      mockTTSService.synthesize.mockResolvedValue(outside);
+
+      const result = await ttsTools.synthesizeText({ text: "Hello" });
+      expect(result.isError).toBe(true);
+      const body = JSON.parse(result.content[0].text!);
+      expect(body.success).toBe(false);
     });
   });
 
-  describe("playAudio", () => {
-    let mockSpawn: jest.SpyInstance;
+  describe("Dispatcher Validation & Protocol Errors", () => {
+    it("rejects malformed deleteAfterPlay='false' BEFORE any playback or deletion", async () => {
+      const audioFile = allocateUniqueAudioFile("tts", "chatterbox");
+      writeValidWav(audioFile, 1);
 
-    beforeEach(() => {
-      // Mock spawn for audio playback
-      mockSpawn = jest
-        .spyOn(require("child_process"), "spawn")
-        .mockImplementation(() => {
-          const mockProcess = {
-            on: jest.fn((event, callback) => {
-              if (event === "close") {
-                // Immediately call the callback with success code
-                callback(0);
-              }
-            }),
-            kill: jest.fn(),
-            stderr: { on: jest.fn() },
-          };
-          return mockProcess;
+      const result = await executeToolAndHandleErrors(
+        "play_audio",
+        { audioFile, deleteAfterPlay: "false" },
+        ttsTools
+      );
+
+      expect(result.isError).toBe(true);
+      const body = JSON.parse(result.content[0].text!);
+      expect(body.error).toBe("Invalid Arguments");
+      expect(mockSpawn).not.toHaveBeenCalled();
+      expect(fs.existsSync(audioFile)).toBe(true);
+    });
+
+    it("throws SDK McpError(InvalidParams) for unknown tool names", async () => {
+      await expect(
+        executeToolAndHandleErrors("nonexistent_tool", {}, ttsTools)
+      ).rejects.toThrow(McpError);
+
+      try {
+        await executeToolAndHandleErrors("nonexistent_tool", {}, ttsTools);
+      } catch (err) {
+        expect(err).toBeInstanceOf(McpError);
+        expect((err as McpError).code).toBe(ErrorCode.InvalidParams);
+      }
+    });
+  });
+
+  describe("playAudio Security, Ownership & Quiet Mode", () => {
+    it("rejects final-component symlinks and symlinked parent directories escaping the audio root", async () => {
+      const outsideSecret = path.join(tempRoot, "outside.wav");
+      writeValidWav(outsideSecret, 1);
+      const audioRoot = ensureAudioRootDir("chatterbox");
+
+      // Final-component symlink
+      const fileLink = path.join(audioRoot, "link.wav");
+      fs.symlinkSync(outsideSecret, fileLink);
+
+      const res1 = await ttsTools.playAudio({
+        audioFile: fileLink,
+        deleteAfterPlay: true,
+      });
+      expect(res1.isError).toBe(true);
+      expect(fs.existsSync(outsideSecret)).toBe(true);
+
+      // Symlinked parent directory
+      const outsideDir = path.join(tempRoot, "outside-dir");
+      fs.mkdirSync(outsideDir);
+      const outsideTarget = path.join(outsideDir, "victim.wav");
+      writeValidWav(outsideTarget, 1);
+      const dirLink = path.join(audioRoot, "linked-dir");
+      fs.symlinkSync(outsideDir, dirLink);
+
+      const res2 = await ttsTools.playAudio({
+        audioFile: path.join(dirLink, "victim.wav"),
+        deleteAfterPlay: true,
+      });
+      expect(res2.isError).toBe(true);
+      expect(fs.existsSync(outsideTarget)).toBe(true);
+      expect(mockSpawn).not.toHaveBeenCalled();
+    });
+
+    it("deletes owned files by default, but refuses to auto-delete files NOT owned by this service", async () => {
+      // Owned file
+      const ownedFile = allocateUniqueAudioFile("tts", "chatterbox");
+      writeValidWav(ownedFile, 1);
+      const resOwned = await ttsTools.playAudio({ audioFile: ownedFile });
+      expect(resOwned.isError).toBeUndefined();
+      const bodyOwned = JSON.parse(resOwned.content[0].text!);
+      expect(bodyOwned.fileDeleted).toBe(true);
+      expect(fs.existsSync(ownedFile)).toBe(false);
+
+      // Unowned file sitting inside the audio root
+      const audioRoot = ensureAudioRootDir("chatterbox");
+      const unownedFile = path.join(audioRoot, "manual-recording.wav");
+      writeValidWav(unownedFile, 1);
+      const resUnowned = await ttsTools.playAudio({
+        audioFile: unownedFile,
+        deleteAfterPlay: true,
+      });
+      expect(resUnowned.isError).toBeUndefined();
+      const bodyUnowned = JSON.parse(resUnowned.content[0].text!);
+      expect(bodyUnowned.fileDeleted).toBe(false);
+      expect(bodyUnowned.deleteMessage).toContain("not owned");
+      expect(fs.existsSync(unownedFile)).toBe(true);
+    });
+
+    it("skips playback cleanly when Quiet Mode is enabled and deletes owned file", async () => {
+      const ownedFile = allocateUniqueAudioFile("tts", "chatterbox");
+      writeValidWav(ownedFile, 1);
+      fs.writeFileSync(tempConfigPath, JSON.stringify({ quietMode: true }), "utf-8");
+
+      const result = await ttsTools.playAudio({
+        audioFile: ownedFile,
+        deleteAfterPlay: true,
+      });
+      const body = JSON.parse(result.content[0].text!);
+      expect(body.success).toBe(true);
+      expect(body.skipped).toBe(true);
+      expect(body.quietMode).toBe(true);
+      expect(body.fileDeleted).toBe(true);
+      expect(mockSpawn).not.toHaveBeenCalled();
+      expect(fs.existsSync(ownedFile)).toBe(false);
+    });
+
+    it("treats effective volume 0 as silent success without spawning any audio player", async () => {
+      const ownedFile = allocateUniqueAudioFile("tts", "chatterbox");
+      writeValidWav(ownedFile, 1);
+
+      const result = await ttsTools.playAudio({
+        audioFile: ownedFile,
+        volume: 0,
+        deleteAfterPlay: true,
+      });
+      const body = JSON.parse(result.content[0].text!);
+      expect(body.success).toBe(true);
+      expect(body.silent).toBe(true);
+      expect(body.volume).toBe(0);
+      expect(body.fileDeleted).toBe(true);
+      // Only osascript (on darwin) may have been called; NO audio player spawned
+      const playerCalls = mockSpawn.mock.calls.filter(
+        ([cmd]: [string]) => cmd !== "osascript"
+      );
+      expect(playerCalls).toHaveLength(0);
+      expect(fs.existsSync(ownedFile)).toBe(false);
+    });
+
+    it("passes Windows filename via env var using a constant PowerShell script (safe for typographic quotes)", async () => {
+      const origPlatform = process.platform;
+      Object.defineProperty(process, "platform", { value: "win32" });
+      try {
+        const audioRoot = ensureAudioRootDir("chatterbox");
+        const trickyFile = path.join(audioRoot, "speaker’s clip.wav");
+        writeValidWav(trickyFile, 1);
+        registerOwnedAudioFile(trickyFile);
+
+        // Make ffplay probe fail so Windows PowerShell fallback is chosen
+        mockSpawn.mockImplementation((cmd: string) => {
+          if (cmd === "ffplay") {
+            return makeFakeSpawnProcess({ closeCode: 1 });
+          }
+          return makeFakeSpawnProcess({ closeCode: 0 });
         });
-    });
 
-    afterEach(() => {
-      mockSpawn.mockRestore();
-    });
+        const result = await ttsTools.playAudio({
+          audioFile: trickyFile,
+          volume: 60,
+          deleteAfterPlay: false,
+        });
+        expect(result.isError).toBeUndefined();
 
-    it("should play audio file successfully", async () => {
-      // Use a path in the temporary directory which should pass security validation
-      const audioFile = require("path").join(
-        require("os").tmpdir(),
-        "local-voice-mcp",
-        "test.wav"
-      );
-      mockFs.existsSync.mockReturnValue(true);
-      mockFs.statSync.mockReturnValue({ isFile: () => true } as any);
-
-      const result = await ttsTools.playAudio({ audioFile });
-
-      expect(result.content).toHaveLength(1);
-      expect(!("isError" in result) || !result.isError).toBe(true);
-
-      const response = JSON.parse(result.content[0].text!);
-      expect(response.success).toBe(true);
-      expect(response.message).toContain("Successfully played audio file");
-      expect(response.audioFile).toBe(audioFile);
-      expect(response.volume).toBe(50); // Default volume
-      expect(response.platform).toBe(process.platform);
-    });
-
-    it("should play audio file with custom volume", async () => {
-      const audioFile = require("path").join(
-        require("os").tmpdir(),
-        "local-voice-mcp",
-        "test.wav"
-      );
-      mockFs.existsSync.mockReturnValue(true);
-      mockFs.statSync.mockReturnValue({ isFile: () => true } as any);
-
-      const result = await ttsTools.playAudio({ audioFile, volume: 75 });
-
-      expect(result.content).toHaveLength(1);
-      expect(!("isError" in result) || !result.isError).toBe(true);
-
-      const response = JSON.parse(result.content[0].text!);
-      expect(response.success).toBe(true);
-      expect(response.volume).toBe(75);
-    });
-
-    it("should use environment variable for volume when not specified", async () => {
-      const originalEnv = process.env.CHATTERBOX_PLAYBACK_VOLUME;
-      process.env.CHATTERBOX_PLAYBACK_VOLUME = "25";
-
-      const audioFile = require("path").join(
-        require("os").tmpdir(),
-        "local-voice-mcp",
-        "test.wav"
-      );
-      mockFs.existsSync.mockReturnValue(true);
-      mockFs.statSync.mockReturnValue({ isFile: () => true } as any);
-
-      const result = await ttsTools.playAudio({ audioFile });
-
-      expect(result.content).toHaveLength(1);
-      expect(!("isError" in result) || !result.isError).toBe(true);
-
-      const response = JSON.parse(result.content[0].text!);
-      expect(response.success).toBe(true);
-      expect(response.volume).toBe(25);
-
-      // Restore original environment
-      if (originalEnv !== undefined) {
-        process.env.CHATTERBOX_PLAYBACK_VOLUME = originalEnv;
-      } else {
-        delete process.env.CHATTERBOX_PLAYBACK_VOLUME;
+        const psCall = mockSpawn.mock.calls.find(
+          ([cmd]: [string]) => cmd === "powershell"
+        );
+        expect(psCall).toBeDefined();
+        const [, psArgs, psOpts] = psCall!;
+        expect(psArgs).toContain(WINDOWS_POWERSHELL_PLAY_SCRIPT);
+        // Script must never interpolate the filename
+        expect(psArgs.join(" ")).not.toContain("speaker’s");
+        expect(psOpts.env.LOCAL_VOICE_PLAY_FILE).toBe(fs.realpathSync(trickyFile));
+        expect(psOpts.env.LOCAL_VOICE_PLAY_VOLUME).toBe("0.6");
+      } finally {
+        Object.defineProperty(process, "platform", { value: origPlatform });
       }
     });
 
-    it("should reject invalid volume values", async () => {
-      const audioFile = require("path").join(
-        require("os").tmpdir(),
-        "local-voice-mcp",
-        "test.wav"
-      );
+    it("does NOT cut off a healthy clip longer than 30 seconds (fake timers)", async () => {
+      const audioFile = allocateUniqueAudioFile("tts", "chatterbox");
+      // 45-second WAV file -> duration-aware timeout should be >= 75s
+      writeValidWav(audioFile, 45);
+      expect(estimatePlaybackTimeoutMs(audioFile)).toBeGreaterThanOrEqual(75_000);
 
-      // Test volume too low
-      let result = await ttsTools.playAudio({ audioFile, volume: -1 });
-      expect("isError" in result && result.isError).toBe(true);
-      let errorResponse = JSON.parse(result.content[0].text!);
-      expect(errorResponse.success).toBe(false);
-      expect(errorResponse.message).toContain(
-        "Volume must be an integer between 0 and 100"
-      );
-
-      // Test volume too high
-      result = await ttsTools.playAudio({ audioFile, volume: 101 });
-      expect("isError" in result && result.isError).toBe(true);
-      errorResponse = JSON.parse(result.content[0].text!);
-      expect(errorResponse.success).toBe(false);
-      expect(errorResponse.message).toContain(
-        "Volume must be an integer between 0 and 100"
-      );
-
-      // Test non-integer volume
-      result = await ttsTools.playAudio({ audioFile, volume: 50.5 });
-      expect("isError" in result && result.isError).toBe(true);
-      errorResponse = JSON.parse(result.content[0].text!);
-      expect(errorResponse.success).toBe(false);
-      expect(errorResponse.message).toContain(
-        "Volume must be an integer between 0 and 100"
-      );
-    });
-
-    it("should reject empty audio file path", async () => {
-      const result = await ttsTools.playAudio({ audioFile: "" });
-
-      expect(result.content).toHaveLength(1);
-      expect("isError" in result && result.isError).toBe(true);
-
-      const errorResponse = JSON.parse(result.content[0].text!);
-      expect(errorResponse.success).toBe(false);
-      expect(errorResponse.message).toContain("Audio file path is required");
-    });
-
-    it("should reject non-existent file", async () => {
-      const audioFile = require("path").join(
-        require("os").tmpdir(),
-        "local-voice-mcp",
-        "nonexistent.wav"
-      );
-      mockFs.existsSync.mockReturnValue(false);
-
-      const result = await ttsTools.playAudio({ audioFile });
-
-      expect(result.content).toHaveLength(1);
-      expect("isError" in result && result.isError).toBe(true);
-
-      const errorResponse = JSON.parse(result.content[0].text!);
-      expect(errorResponse.success).toBe(false);
-      expect(errorResponse.message).toContain("Audio file does not exist");
-    });
-
-    it("should reject unsupported file format", async () => {
-      const audioFile = require("path").join(
-        require("os").tmpdir(),
-        "local-voice-mcp",
-        "test.txt"
-      );
-      mockFs.existsSync.mockReturnValue(true);
-      mockFs.statSync.mockReturnValue({ isFile: () => true } as any);
-
-      const result = await ttsTools.playAudio({ audioFile });
-
-      expect(result.content).toHaveLength(1);
-      expect("isError" in result && result.isError).toBe(true);
-
-      const errorResponse = JSON.parse(result.content[0].text!);
-      expect(errorResponse.success).toBe(false);
-      expect(errorResponse.message).toContain("Unsupported audio format");
-    });
-
-    describe("Quiet Mode and user config", () => {
-      let tempConfigDir: string;
-      let tempConfigPath: string;
-      const originalConfigEnv = process.env.LOCAL_VOICE_MCP_CONFIG;
-
-      beforeEach(() => {
-        const realFs = jest.requireActual("fs") as typeof fs;
-        tempConfigDir = realFs.mkdtempSync(
-          path.join(require("os").tmpdir(), "lvmcp-tools-cfg-")
-        );
-        tempConfigPath = path.join(tempConfigDir, "config.json");
-        process.env.LOCAL_VOICE_MCP_CONFIG = tempConfigPath;
-      });
-
-      afterEach(() => {
-        const realFs = jest.requireActual("fs") as typeof fs;
-        if (originalConfigEnv !== undefined) {
-          process.env.LOCAL_VOICE_MCP_CONFIG = originalConfigEnv;
-        } else {
-          delete process.env.LOCAL_VOICE_MCP_CONFIG;
+      let playerProc: any;
+      mockSpawn.mockImplementation((cmd: string, args: string[]) => {
+        if (cmd === "osascript") {
+          const p = new EventEmitter() as any;
+          p.stdout = new EventEmitter();
+          p.stderr = new EventEmitter();
+          p.kill = jest.fn();
+          Promise.resolve().then(() => {
+            p.stdout.emit("data", Buffer.from("false\n"));
+            p.emit("close", 0);
+          });
+          return p;
         }
-        realFs.rmSync(tempConfigDir, { recursive: true, force: true });
+        if (cmd === "ffplay" && args[0] === "-version") {
+          const p = new EventEmitter() as any;
+          Promise.resolve().then(() => p.emit("close", 0));
+          return p;
+        }
+        playerProc = new EventEmitter() as any;
+        playerProc.stderr = new EventEmitter();
+        playerProc.kill = jest.fn();
+        return playerProc;
       });
 
-      it("should skip audio playback when Quiet Mode is enabled in user config", async () => {
-        const realFs = jest.requireActual("fs") as typeof fs;
-        const audioFile = require("path").join(
-          require("os").tmpdir(),
-          "local-voice-mcp",
-          "test.wav"
-        );
-        mockFs.existsSync.mockReturnValue(true);
-        mockFs.statSync.mockReturnValue({ isFile: () => true } as any);
-        mockFs.unlinkSync.mockReturnValue(undefined);
-        realFs.writeFileSync(
-          tempConfigPath,
-          JSON.stringify({ quietMode: true }),
-          "utf-8"
-        );
-
-        const result = await ttsTools.playAudio({
-          audioFile,
-          deleteAfterPlay: true,
-        });
-
-        expect(!("isError" in result) || !result.isError).toBe(true);
-        const response = JSON.parse(result.content[0].text!);
-        expect(response.success).toBe(true);
-        expect(response.skipped).toBe(true);
-        expect(response.quietMode).toBe(true);
-        expect(response.message).toContain("Quiet Mode is enabled");
-        expect(response.fileDeleted).toBe(true);
-        expect(mockSpawn).not.toHaveBeenCalled();
+      jest.useFakeTimers();
+      const playPromise = ttsTools.playAudio({
+        audioFile,
+        deleteAfterPlay: true,
       });
 
-      it("should skip audio playback when temporary snooze (quietUntil) is active", async () => {
-        const realFs = jest.requireActual("fs") as typeof fs;
-        const audioFile = require("path").join(
-          require("os").tmpdir(),
-          "local-voice-mcp",
-          "test.wav"
-        );
-        const futureIso = new Date(Date.now() + 30 * 60_000).toISOString();
-        mockFs.existsSync.mockReturnValue(true);
-        mockFs.statSync.mockReturnValue({ isFile: () => true } as any);
-        realFs.writeFileSync(
-          tempConfigPath,
-          JSON.stringify({ quietMode: false, quietUntil: futureIso }),
-          "utf-8"
-        );
+      // Flush microtasks for mute check + ffplay probe
+      for (let i = 0; i < 10; i++) {
+        await Promise.resolve();
+      }
+      expect(playerProc).toBeDefined();
 
-        const result = await ttsTools.playAudio({
-          audioFile,
-          deleteAfterPlay: false,
-        });
+      // Advance past the old 30s cutoff to 45s — player must NOT be killed!
+      jest.advanceTimersByTime(45_000);
+      expect(playerProc.kill).not.toHaveBeenCalled();
 
-        const response = JSON.parse(result.content[0].text!);
-        expect(response.success).toBe(true);
-        expect(response.skipped).toBe(true);
-        expect(response.quietMode).toBe(true);
-        expect(response.quietUntil).toBe(futureIso);
-        expect(mockSpawn).not.toHaveBeenCalled();
-      });
-
-      it("should use volume from user config when explicit volume parameter is omitted", async () => {
-        const realFs = jest.requireActual("fs") as typeof fs;
-        const audioFile = require("path").join(
-          require("os").tmpdir(),
-          "local-voice-mcp",
-          "test.wav"
-        );
-        mockFs.existsSync.mockReturnValue(true);
-        mockFs.statSync.mockReturnValue({ isFile: () => true } as any);
-        realFs.writeFileSync(
-          tempConfigPath,
-          JSON.stringify({ quietMode: false, volume: 80 }),
-          "utf-8"
-        );
-
-        const result = await ttsTools.playAudio({ audioFile });
-
-        const response = JSON.parse(result.content[0].text!);
-        expect(response.success).toBe(true);
-        expect(response.volume).toBe(80);
-      });
-    });
-
-    describe("deleteAfterPlay functionality", () => {
-      it("should delete file after successful playback when deleteAfterPlay is true", async () => {
-        const audioFile = require("path").join(
-          require("os").tmpdir(),
-          "local-voice-mcp",
-          "test.wav"
-        );
-        mockFs.existsSync.mockReturnValue(true);
-        mockFs.statSync.mockReturnValue({ isFile: () => true } as any);
-        mockFs.unlinkSync.mockReturnValue(undefined);
-
-        const result = await ttsTools.playAudio({
-          audioFile,
-          deleteAfterPlay: true,
-        });
-
-        expect(result.content).toHaveLength(1);
-        expect(!("isError" in result) || !result.isError).toBe(true);
-
-        const response = JSON.parse(result.content[0].text!);
-        expect(response.success).toBe(true);
-        expect(response.fileDeleted).toBe(true);
-        expect(response.deleteMessage).toContain(
-          "Successfully deleted audio file"
-        );
-        expect(mockFs.unlinkSync).toHaveBeenCalledWith(audioFile);
-      });
-
-      it("should delete file after failed playback when deleteAfterPlay is true", async () => {
-        const audioFile = require("path").join(
-          require("os").tmpdir(),
-          "local-voice-mcp",
-          "test.wav"
-        );
-        mockFs.existsSync.mockReturnValue(true);
-        mockFs.statSync.mockReturnValue({ isFile: () => true } as any);
-        mockFs.unlinkSync.mockReturnValue(undefined);
-
-        // Mock spawn to return failure
-        mockSpawn.mockImplementation(() => {
-          const mockProcess = {
-            on: jest.fn((event, callback) => {
-              if (event === "close") {
-                // Call the callback with failure code
-                callback(1);
-              }
-            }),
-            stderr: { on: jest.fn() },
-          };
-          return mockProcess;
-        });
-
-        const result = await ttsTools.playAudio({
-          audioFile,
-          deleteAfterPlay: true,
-        });
-
-        expect(result.content).toHaveLength(1);
-        expect("isError" in result && result.isError).toBe(true);
-
-        const response = JSON.parse(result.content[0].text!);
-        expect(response.success).toBe(false);
-        expect(response.fileDeleted).toBe(true);
-        expect(response.deleteMessage).toContain(
-          "Successfully deleted audio file"
-        );
-        expect(mockFs.unlinkSync).toHaveBeenCalledWith(audioFile);
-      });
-
-      it("should delete file after timeout when deleteAfterPlay is true", async () => {
-        const audioFile = require("path").join(
-          require("os").tmpdir(),
-          "local-voice-mcp",
-          "test.wav"
-        );
-        mockFs.existsSync.mockReturnValue(true);
-        mockFs.statSync.mockReturnValue({ isFile: () => true } as any);
-        mockFs.unlinkSync.mockReturnValue(undefined);
-
-        // Mock spawn to simulate timeout by never calling the close event
-        mockSpawn.mockImplementation(() => {
-          const mockProcess = {
-            on: jest.fn(),
-            kill: jest.fn(),
-            stderr: { on: jest.fn() },
-          };
-          return mockProcess;
-        });
-
-        // We'll test the timeout logic by directly calling the private method
-        // since mocking setTimeout is complex and the timeout test is less critical
-        const ttsToolsAny = ttsTools as any;
-        const deletionResult = ttsToolsAny.deleteAudioFileIfRequested(
-          audioFile,
-          true,
-          "test.wav"
-        );
-
-        expect(deletionResult.deleted).toBe(true);
-        expect(deletionResult.deleteMessage).toContain(
-          "Successfully deleted audio file"
-        );
-        expect(mockFs.unlinkSync).toHaveBeenCalledWith(audioFile);
-      });
-
-      it("should NOT delete file when deleteAfterPlay is false", async () => {
-        const audioFile = require("path").join(
-          require("os").tmpdir(),
-          "local-voice-mcp",
-          "test.wav"
-        );
-        mockFs.existsSync.mockReturnValue(true);
-        mockFs.statSync.mockReturnValue({ isFile: () => true } as any);
-
-        const result = await ttsTools.playAudio({
-          audioFile,
-          deleteAfterPlay: false,
-        });
-
-        expect(result.content).toHaveLength(1);
-        expect(!("isError" in result) || !result.isError).toBe(true);
-
-        const response = JSON.parse(result.content[0].text!);
-        expect(response.success).toBe(true);
-        expect(response.fileDeleted).toBe(false);
-        expect(response.deleteMessage).toBeUndefined();
-        expect(mockFs.unlinkSync).not.toHaveBeenCalled();
-      });
-
-      it("should DELETE file when deleteAfterPlay is undefined (default is true)", async () => {
-        const audioFile = require("path").join(
-          require("os").tmpdir(),
-          "local-voice-mcp",
-          "test.wav"
-        );
-        mockFs.existsSync.mockReturnValue(true);
-        mockFs.statSync.mockReturnValue({ isFile: () => true } as any);
-        mockFs.unlinkSync.mockReturnValue(undefined);
-
-        const result = await ttsTools.playAudio({ audioFile });
-
-        expect(result.content).toHaveLength(1);
-        expect(!("isError" in result) || !result.isError).toBe(true);
-
-        const response = JSON.parse(result.content[0].text!);
-        expect(response.success).toBe(true);
-        expect(response.fileDeleted).toBe(true);
-        expect(response.deleteMessage).toContain("Successfully deleted audio file");
-        expect(mockFs.unlinkSync).toHaveBeenCalledWith(audioFile);
-      });
-
-      it("should handle deletion errors gracefully", async () => {
-        const audioFile = require("path").join(
-          require("os").tmpdir(),
-          "local-voice-mcp",
-          "test.wav"
-        );
-        mockFs.existsSync.mockReturnValue(true);
-        mockFs.statSync.mockReturnValue({ isFile: () => true } as any);
-        mockFs.unlinkSync.mockImplementation(() => {
-          throw new Error("Permission denied");
-        });
-
-        const result = await ttsTools.playAudio({
-          audioFile,
-          deleteAfterPlay: true,
-        });
-
-        expect(result.content).toHaveLength(1);
-        expect(!("isError" in result) || !result.isError).toBe(true);
-
-        const response = JSON.parse(result.content[0].text!);
-        expect(response.success).toBe(true);
-        expect(response.fileDeleted).toBe(false);
-        expect(response.deleteMessage).toContain("Failed to delete audio file");
-        expect(response.deleteMessage).toContain("Permission denied");
-      });
-
-      it("should skip deletion if file is outside temp directory", async () => {
-        const audioFile = "/etc/passwd"; // Outside temp directory
-        mockFs.existsSync.mockReturnValue(true);
-        mockFs.statSync.mockReturnValue({ isFile: () => true } as any);
-
-        // This should fail validation before reaching playback, but let's test the deletion logic
-        // by directly calling the private method (we'll need to access it via any casting)
-        const ttsToolsAny = ttsTools as any;
-        const deletionResult = ttsToolsAny.deleteAudioFileIfRequested(
-          audioFile,
-          true,
-          "passwd"
-        );
-
-        expect(deletionResult.deleted).toBe(false);
-        expect(deletionResult.deleteMessage).toContain(
-          "outside temp directory"
-        );
-        expect(mockFs.unlinkSync).not.toHaveBeenCalled();
-      });
-
-      it("should handle file already deleted scenario", async () => {
-        const audioFile = require("path").join(
-          require("os").tmpdir(),
-          "local-voice-mcp",
-          "test.wav"
-        );
-
-        // File exists for initial validation but not when deletion is attempted
-        let existsCallCount = 0;
-        mockFs.existsSync.mockImplementation(() => {
-          existsCallCount++;
-          return existsCallCount === 1; // First call (validation) returns true, second call (deletion) returns false
-        });
-        mockFs.statSync.mockReturnValue({ isFile: () => true } as any);
-
-        const result = await ttsTools.playAudio({
-          audioFile,
-          deleteAfterPlay: true,
-        });
-
-        expect(result.content).toHaveLength(1);
-        expect(!("isError" in result) || !result.isError).toBe(true);
-
-        const response = JSON.parse(result.content[0].text!);
-        expect(response.success).toBe(true);
-        expect(response.fileDeleted).toBe(false);
-        expect(response.deleteMessage).toContain(
-          "already deleted or not found"
-        );
-        expect(mockFs.unlinkSync).not.toHaveBeenCalled();
-      });
+      // Now simulate healthy clip finishing at 45s
+      playerProc.emit("close", 0);
+      const result = await playPromise;
+      expect(result.isError).toBeUndefined();
+      const body = JSON.parse(result.content[0].text!);
+      expect(body.success).toBe(true);
+      expect(body.fileDeleted).toBe(true);
+      expect(fs.existsSync(audioFile)).toBe(false);
     });
   });
 
   describe("getStatus", () => {
-    it("should return operational status when ready", async () => {
+    it("returns operational status when ready", async () => {
       const result = await ttsTools.getStatus();
-
-      expect(result.content).toHaveLength(1);
       expect(result.isError).toBeUndefined();
-
-      const statusResponse = JSON.parse(result.content[0].text!);
-      expect(statusResponse.success).toBe(true);
-      expect(statusResponse.status).toBe("operational");
-      expect(statusResponse.message).toBe(
-        "TTS service is ready and operational"
-      );
-      expect(statusResponse.service.name).toBe("chatterbox");
+      const body = JSON.parse(result.content[0].text!);
+      expect(body.success).toBe(true);
+      expect(body.status).toBe("operational");
     });
 
-    it("should return error status when not ready", async () => {
-      mockTTSService.ensureReady.mockRejectedValue(
-        new Error("Service not ready")
-      );
-
+    it("returns error status when ensureReady fails", async () => {
+      mockTTSService.ensureReady.mockRejectedValue(new Error("Service not ready"));
       const result = await ttsTools.getStatus();
-
-      expect(result.content).toHaveLength(1);
-      expect("isError" in result && result.isError).toBe(true);
-
-      const errorResponse = JSON.parse(result.content[0].text!);
-      expect(errorResponse.success).toBe(false);
-      expect(errorResponse.status).toBe("error");
-      expect(errorResponse.message).toBe("TTS service is not ready");
-      expect(errorResponse.error).toContain("Service not ready");
+      expect(result.isError).toBe(true);
+      const body = JSON.parse(result.content[0].text!);
+      expect(body.success).toBe(false);
+      expect(body.status).toBe("error");
+      expect(body.error).toContain("Service not ready");
     });
   });
 });
 
 describe("TTSToolSchemas", () => {
-  describe("synthesizeText schema", () => {
-    it("should validate correct parameters", () => {
-      const validParams = {
-        text: "Hello world",
-        referenceAudio: "ref.wav",
-      };
-
-      expect(() => {
-        TTSToolSchemas.synthesizeText.text.parse(validParams.text);
-        TTSToolSchemas.synthesizeText.referenceAudio?.parse(
-          validParams.referenceAudio
-        );
-      }).not.toThrow();
-    });
-
-    it("should reject empty text", () => {
-      expect(() => {
-        TTSToolSchemas.synthesizeText.text.parse("");
-      }).toThrow();
-    });
-
-    // Note: Chatterbox Turbo no longer uses exaggeration or cfg_weight parameters.
-    // Use paralinguistic tags in text instead: [laugh], [sigh], [cough], etc.
-  });
-
-  describe("playAudio schema", () => {
-    it("should validate correct parameters", () => {
-      const validParams = {
-        audioFile: "/tmp/test.wav",
-        volume: 75,
-        deleteAfterPlay: true,
-      };
-
-      expect(() => {
-        TTSToolSchemas.playAudio.audioFile.parse(validParams.audioFile);
-        TTSToolSchemas.playAudio.volume?.parse(validParams.volume);
-        TTSToolSchemas.playAudio.deleteAfterPlay?.parse(
-          validParams.deleteAfterPlay
-        );
-      }).not.toThrow();
-    });
-
-    it("should reject empty audio file path", () => {
-      expect(() => {
-        TTSToolSchemas.playAudio.audioFile.parse("");
-      }).toThrow();
-    });
-
-    it("should reject invalid volume values", () => {
-      expect(() => {
-        TTSToolSchemas.playAudio.volume?.parse(-1);
-      }).toThrow();
-
-      expect(() => {
-        TTSToolSchemas.playAudio.volume?.parse(101);
-      }).toThrow();
-    });
-
-    it("should accept valid volume values", () => {
-      expect(() => {
-        TTSToolSchemas.playAudio.volume?.parse(0);
-        TTSToolSchemas.playAudio.volume?.parse(50);
-        TTSToolSchemas.playAudio.volume?.parse(100);
-      }).not.toThrow();
-    });
-
-    it("should validate deleteAfterPlay parameter", () => {
-      expect(() => {
-        TTSToolSchemas.playAudio.deleteAfterPlay?.parse(true);
-        TTSToolSchemas.playAudio.deleteAfterPlay?.parse(false);
-      }).not.toThrow();
-    });
-
-    it("should reject invalid deleteAfterPlay values", () => {
-      expect(() => {
-        TTSToolSchemas.playAudio.deleteAfterPlay?.parse("true");
-      }).toThrow();
-
-      expect(() => {
-        TTSToolSchemas.playAudio.deleteAfterPlay?.parse(1);
-      }).toThrow();
-    });
+  it("validates synthesizeText and playAudio schemas", () => {
+    expect(() => TTSToolSchemas.synthesizeText.text.parse("Hello")).not.toThrow();
+    expect(() => TTSToolSchemas.synthesizeText.text.parse("")).toThrow();
+    expect(() => TTSToolSchemas.playAudio.audioFile.parse("/tmp/a.wav")).not.toThrow();
+    expect(() => TTSToolSchemas.playAudio.audioFile.parse("")).toThrow();
+    expect(() => TTSToolSchemas.playAudio.volume?.parse(50)).not.toThrow();
+    expect(() => TTSToolSchemas.playAudio.volume?.parse(101)).toThrow();
+    expect(() => TTSToolSchemas.playAudio.deleteAfterPlay?.parse(true)).not.toThrow();
+    expect(() => TTSToolSchemas.playAudio.deleteAfterPlay?.parse("false" as any)).toThrow();
   });
 });

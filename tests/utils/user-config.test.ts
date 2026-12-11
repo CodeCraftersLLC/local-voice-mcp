@@ -202,4 +202,37 @@ describe("user-config", () => {
     expect(raw.customKey).toBe("keep-me");
     expect(raw.nested).toEqual({ a: 1 });
   });
+
+  it("matches the shared cross-language ISO timestamp acceptance and rejection fixtures", () => {
+    const accepted: Array<[string, number]> = [
+      ["2030-04-01T12:00:00Z", Date.UTC(2030, 3, 1, 12, 0, 0, 0)],
+      ["2030-04-01T12:30:45.125Z", Date.UTC(2030, 3, 1, 12, 30, 45, 125)],
+      ["2030-04-01 12:15", Date.UTC(2030, 3, 1, 12, 15, 0, 0)],
+      ["2030-04-01T14:00:00+02:00", Date.UTC(2030, 3, 1, 12, 0, 0, 0)],
+      ["2030-04-01T07:00:00-05:00", Date.UTC(2030, 3, 1, 12, 0, 0, 0)],
+      ["2030-04-01t12:00:00z", Date.UTC(2030, 3, 1, 12, 0, 0, 0)],
+    ];
+    for (const [raw, expectedMs] of accepted) {
+      expect(parseIsoTimestampUtc(raw)).toBe(expectedMs);
+    }
+
+    // Must be rejected identically in both Node and Python (tray_app.py)
+    const rejected = [
+      "",
+      "   ",
+      "2030-04-01",
+      "2030-04-01T12",
+      "2030-04-01T24:00:00Z",
+      "2030-04-01T12:60:00Z",
+      "2030-04-01T12:00:60Z",
+      "2030-02-29T12:00:00Z",
+      "2030-04-01T12:00:00+25:00",
+      "2030-04-01T12:00:00+00:60",
+      "2030-W14-1",
+      "Apr 1 2030 12:00:00 GMT",
+    ];
+    for (const raw of rejected) {
+      expect(parseIsoTimestampUtc(raw)).toBeNaN();
+    }
+  });
 });
